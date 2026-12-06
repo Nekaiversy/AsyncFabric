@@ -204,3 +204,15 @@ GitHub Actions; результаты локальных checkout не подме
 
 SHA-256 локального `asyncfabric-api-0.166.2+local.jar`:
 `b8209ffbe30b8cfdc9338cab3d5d246d39deff5849ed0aed02dcc30c799cfbf6`.
+
+## Перенос в Nekaiversy
+
+6 декабря 2026 года GitHub подтвердил перенос `safedecimal/AsyncFabric` в
+`Nekaiversy/AsyncFabric` с сохранением repository ID `1457624468`.
+Существующий релиз `v0.20.1-async` (ID `445990186`) и его четыре файла сохранены.
+Описание и профиль организации обновлены для Abjection и AsyncFabric;
+служебный репозиторий `.github` хранит профиль организации.
+
+Выполнявшийся CI run `47625576423` отменён GitHub с причиной
+`repository transferred`; это не ошибка компиляции или тестов. Проверка
+монорепозитория повторно запускается уже в новой организации.

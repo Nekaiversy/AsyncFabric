@@ -18,8 +18,14 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-# Bound resources and avoid leaving a persistent Gradle daemon after local builds.
-common_args=(-x javadoc --console=plain --no-daemon --max-workers=2 --no-parallel)
+# Local builds leave no persistent daemon. Reuse one on the disposable CI runner
+# to avoid cold configuration for each provider; always stop it on script exit.
+daemon_arg=--no-daemon
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+	daemon_arg=--daemon
+	trap './gradlew --stop >/dev/null 2>&1 || true' EXIT
+fi
+common_args=(-x javadoc --console=plain "$daemon_arg" --max-workers=2 --no-parallel)
 
 echo '== 1/3: configure the project so Loom writes its cache'
 ./gradlew help "${common_args[@]}"
