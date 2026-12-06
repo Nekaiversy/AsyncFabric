@@ -18,8 +18,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
+# Bound resources and avoid leaving a persistent Gradle daemon after local builds.
+common_args=(-x javadoc --console=plain --no-daemon --max-workers=2 --no-parallel)
+
 echo '== 1/3: configure the project so Loom writes its cache'
-./gradlew help --console=plain
+./gradlew help "${common_args[@]}"
 
 echo '== 2/3: package every module that publishes a classtweaker'
 # One module per invocation, with parallelism off. Building them in a single invocation makes
@@ -33,7 +36,7 @@ base_modules="asyncfabric-api-base asyncfabric-transitive-access-wideners-v1 asy
 
 for module in $base_modules; do
 	echo "   :${module}:jar"
-	./gradlew ":${module}:jar" --console=plain --no-parallel -q
+	./gradlew ":${module}:jar" "${common_args[@]}" -q
 done
 
 tweakers=$(find . -path '*/src/main/resources/*.classtweaker' -o -path '*/src/client/resources/*.classtweaker' | sort -u)
@@ -44,8 +47,8 @@ for tweaker in $tweakers; do
 		*" $module "*) continue ;;
 	esac
 	echo "   :${module}:jar"
-	./gradlew ":${module}:jar" --console=plain --no-parallel -q || echo "   (skipped: depends on a provider not yet packaged)"
+	./gradlew ":${module}:jar" "${common_args[@]}" -q || echo "   (skipped: depends on a provider not yet packaged)"
 done
 
 echo '== 3/3: build everything'
-./gradlew build -x javadoc --console=plain "${@}"
+./gradlew build :build-logic:check "${common_args[@]}" "${@}"

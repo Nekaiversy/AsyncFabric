@@ -19,8 +19,10 @@ package net.asyncfabric.impl.async;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -63,12 +65,21 @@ public final class AsyncDispatch {
 		List<CompletableFuture<?>> futures = new ArrayList<>(listeners.length);
 
 		for (T listener : listeners) {
-			futures.add(AsyncScheduler.supplyAsync(() -> call.apply(listener))
-					.thenCompose(Function.identity())
-					.exceptionally(throwable -> {
-						ListenerFailures.record(name, throwable);
-						return null;
-					}));
+			CompletableFuture<Void> future;
+
+			try {
+				future = AsyncScheduler.supplyAsync(() -> call.apply(listener)).thenCompose(Function.identity());
+			} catch (RejectedExecutionException e) {
+				// Keep the barrier over listeners already submitted, even if the executor stops
+				// accepting work partway through the batch.
+				future = CompletableFuture.failedFuture(e);
+			}
+
+			futures.add(future.whenComplete((ignored, throwable) -> {
+				if (throwable == null) return;
+
+				ListenerFailures.record(name, throwable);
+			}));
 		}
 
 		return AsyncScheduler.joinAll(futures);
@@ -79,6 +90,8 @@ public final class AsyncDispatch {
 	 *
 	 * <p>The caller usually blocks on the returned future (lifecycle moments must finish
 	 * before the game moves on); see {@link AsyncAwait}.
+	 * Cancelling the returned future skips listeners that have not been admitted by a worker;
+	 * it does not cancel or interrupt a callback already running.
 	 *
 	 * @param listeners the listeners to run, in order
 	 * @param call starts one listener
@@ -86,14 +99,39 @@ public final class AsyncDispatch {
 	 * @return a future completing when all listeners ran or one failed
 	 */
 	public static <T> CompletableFuture<Void> chainAll(T[] listeners, Function<T, CompletableFuture<Void>> call) {
+		OrderedDispatch result = new OrderedDispatch();
 		CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
 
 		for (T listener : listeners) {
-			chain = chain.thenCompose(ignored -> AsyncScheduler.supplyAsync(() -> call.apply(listener))
+			chain = chain.thenCompose(ignored -> AsyncScheduler.supplyAsync(() -> {
+				// Check on the worker: submission may have queued this listener before its
+				// lifecycle wait timed out.
+				if (result.abandoned) {
+					throw new CancellationException("The lifecycle wait ended before this listener started");
+				}
+
+				return call.apply(listener);
+			})
 					.thenCompose(Function.identity()));
 		}
 
-		return chain;
+		chain.whenComplete((ignored, throwable) -> {
+			if (throwable == null) {
+				result.complete(null);
+			} else {
+				ListenerFailures.record("ordered_async_event", throwable);
+				result.completeExceptionally(throwable);
+			}
+		});
+
+		return result;
+	}
+
+	/** Stops admitting ordered listeners after a lifecycle wait ends; running work is not cancelled. */
+	static void abandonPending(CompletableFuture<?> future) {
+		if (future instanceof OrderedDispatch dispatch) {
+			dispatch.abandoned = true;
+		}
 	}
 
 	/**
@@ -120,7 +158,11 @@ public final class AsyncDispatch {
 			return CompletableFuture.completedFuture(null);
 		}
 
-		return parallel(name, listeners, call).whenComplete((ignored, throwable) -> gate.inFlight.set(false));
+		CompletableFuture<Void> completion = parallel(name, listeners, call)
+				.whenComplete((ignored, throwable) -> gate.inFlight.set(false));
+		// Cancelling the observer must neither release the gate while callbacks are alive nor
+		// cancel the private completion stage that eventually releases it.
+		return completion.copy();
 	}
 
 	/** @return how many calls were skipped because the previous batch had not finished */
@@ -139,5 +181,17 @@ public final class AsyncDispatch {
 	private static final class Gate {
 		private final AtomicBoolean inFlight = new AtomicBoolean();
 		private final AtomicLong dropped = new AtomicLong();
+	}
+
+	private static final class OrderedDispatch extends CompletableFuture<Void> {
+		private volatile boolean abandoned;
+
+		@Override
+		public boolean cancel(boolean mayInterruptIfRunning) {
+			// Publish abandonment before exposing cancellation to the waiter. A worker that
+			// already passed its admission check owns the current callback and may finish it.
+			abandoned = true;
+			return super.cancel(mayInterruptIfRunning);
+		}
 	}
 }

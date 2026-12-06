@@ -108,12 +108,30 @@ public final class ModDiscoverer {
 	}
 
 	public List<ModCandidateImpl> discoverMods(AsyncFabricLoaderImpl loader, Map<String, Set<ModCandidateImpl>> envDisabledModsOut) throws ModResolutionException {
-		long startTime = System.nanoTime();
 		// named daemon pool: plain `new ForkJoinPool()` used non-daemon unnamed threads,
 		// which kept the JVM alive and were invisible in thread dumps
 		ForkJoinPool pool = AsyncExecutor.newPool();
+
+		try {
+			return discoverMods(loader, envDisabledModsOut, pool);
+		} finally {
+			// Main-thread metadata validation and candidate merging can fail too, before
+			// the scan barrier. Never leave this discovery's workers running on those exits.
+			pool.shutdownNow();
+		}
+	}
+
+	private List<ModCandidateImpl> discoverMods(AsyncFabricLoaderImpl loader, Map<String, Set<ModCandidateImpl>> envDisabledModsOut, ForkJoinPool pool) throws ModResolutionException {
+		long startTime = System.nanoTime();
+		int timeout = Integer.getInteger(SystemProperties.DEBUG_DISCOVERY_TIMEOUT, 60);
+
+		if (timeout <= 0) timeout = Integer.MAX_VALUE;
+
+		long timeoutNanos = TimeUnit.SECONDS.toNanos(timeout);
+		long discoveryStarted = System.nanoTime();
 		Set<Path> processedPaths = new HashSet<>(); // suppresses duplicate paths
 		List<Future<ModCandidateImpl>> futures = new ArrayList<>();
+		List<Future<List<CandidateBatch>>> finderFutures = new ArrayList<>(candidateFinders.size());
 
 		ModCandidateConsumer taskSubmitter = (paths, requiresRemap) -> {
 			List<Path> pendingPaths = new ArrayList<>(paths.size());
@@ -131,8 +149,57 @@ public final class ModDiscoverer {
 			}
 		};
 
+		// Finders only enumerate paths and report them through their consumer. Collect each
+		// finder's batches independently, then merge them below in registration order so
+		// duplicate-path precedence and scan submission order stay deterministic.
 		for (ModCandidateFinder finder : candidateFinders) {
-			finder.findCandidates(taskSubmitter);
+			finderFutures.add(pool.submit(() -> {
+				List<CandidateBatch> batches = new ArrayList<>();
+				finder.findCandidates((paths, requiresRemap) ->
+						batches.add(new CandidateBatch(new ArrayList<>(paths), requiresRemap)));
+				return batches;
+			}));
+		}
+
+		List<List<CandidateBatch>> finderResults = new ArrayList<>(finderFutures.size());
+		List<Throwable> finderFailures = new ArrayList<>();
+
+		for (Future<List<CandidateBatch>> future : finderFutures) {
+			try {
+				long remainingNanos = remainingNanos(discoveryStarted, timeoutNanos);
+
+				if (remainingNanos <= 0) throw new TimeoutException();
+
+				finderResults.add(future.get(remainingNanos, TimeUnit.NANOSECONDS));
+			} catch (ExecutionException e) {
+				finderResults.add(Collections.emptyList());
+				finderFailures.add(e);
+			} catch (TimeoutException e) {
+				pool.shutdownNow();
+				throw discoveryTimeout(timeout);
+			} catch (InterruptedException e) {
+				pool.shutdownNow();
+				Thread.currentThread().interrupt();
+				throw new FormattedException("Mod discovery interrupted!", e);
+			}
+		}
+
+		if (!finderFailures.isEmpty()) {
+			ModResolutionException finderException = null;
+
+			for (Throwable failure : finderFailures) {
+				finderException = ExceptionUtil.gatherExceptions(failure, finderException,
+						exc -> new ModResolutionException("Mod candidate finder failed!", exc));
+			}
+
+			pool.shutdown();
+			throw finderException;
+		}
+
+		for (List<CandidateBatch> batches : finderResults) {
+			for (CandidateBatch batch : batches) {
+				taskSubmitter.accept(batch.paths, batch.requiresRemap);
+			}
 		}
 
 		List<ModCandidateImpl> candidates = new ArrayList<>();
@@ -159,13 +226,14 @@ public final class ModDiscoverer {
 
 		ModResolutionException exception = null;
 
-		int timeout = Integer.getInteger(SystemProperties.DEBUG_DISCOVERY_TIMEOUT, 60);
-		if (timeout <= 0) timeout = Integer.MAX_VALUE;
-
 		try {
 			pool.shutdown();
 
-			pool.awaitTermination(timeout, TimeUnit.SECONDS);
+			long remainingNanos = remainingNanos(discoveryStarted, timeoutNanos);
+
+			if (remainingNanos <= 0 || !pool.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS)) {
+				throw new TimeoutException();
+			}
 
 			for (Future<ModCandidateImpl> future : futures) {
 				if (!future.isDone()) {
@@ -195,10 +263,11 @@ public final class ModDiscoverer {
 				}
 			}
 		} catch (TimeoutException e) {
-			throw new FormattedException("Mod discovery took too long!",
-					"Analyzing the mod folder contents took longer than %d seconds. This may be caused by unusually slow hardware, pathological antivirus interference or other issues. The timeout can be changed with the system property %s (-D%<s=<desired timeout in seconds>).",
-					timeout, SystemProperties.DEBUG_DISCOVERY_TIMEOUT);
+			pool.shutdownNow();
+			throw discoveryTimeout(timeout);
 		} catch (InterruptedException e) {
+			pool.shutdownNow();
+			Thread.currentThread().interrupt();
 			throw new FormattedException("Mod discovery interrupted!", e);
 		}
 
@@ -241,6 +310,16 @@ public final class ModDiscoverer {
 		return new ArrayList<>(ret);
 	}
 
+	private static long remainingNanos(long started, long timeoutNanos) {
+		return timeoutNanos - (System.nanoTime() - started);
+	}
+
+	private static FormattedException discoveryTimeout(int timeoutSeconds) {
+		return new FormattedException("Mod discovery took too long!",
+				"Analyzing the mod folder contents took longer than %d seconds. This may be caused by unusually slow hardware, pathological antivirus interference or other issues. The timeout can be changed with the system property %s (-D%<s=<desired timeout in seconds>).",
+				timeoutSeconds, SystemProperties.DEBUG_DISCOVERY_TIMEOUT);
+	}
+
 	public List<Path> getNonAsyncFabricMods() {
 		return Collections.unmodifiableList(nonAsyncFabricMods);
 	}
@@ -268,6 +347,16 @@ public final class ModDiscoverer {
 
 		if (info != null) {
 			foreignMetadataMods.add(info);
+		}
+	}
+
+	private static final class CandidateBatch {
+		final List<Path> paths;
+		final boolean requiresRemap;
+
+		CandidateBatch(List<Path> paths, boolean requiresRemap) {
+			this.paths = paths;
+			this.requiresRemap = requiresRemap;
 		}
 	}
 

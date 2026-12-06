@@ -18,9 +18,8 @@ package net.asyncfabric.impl.async.world;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
 
 import net.asyncfabric.impl.async.AsyncSchedulerImpl;
@@ -28,34 +27,46 @@ import net.asyncfabric.impl.async.AsyncSchedulerImpl;
 /**
  * Ticks randomly-ticking chunks and their block entities in parallel, over disjoint regions.
  *
- * <p>This is the second parallel surface, after entities. It is deliberately narrower:
+ * <p>This experimental path batches work by region:
  *
  * <ul>
- *   <li>Block and fluid random ticks run in parallel, because they mutate one block and vanilla
- *   already tolerates them being applied in any order within a tick.</li>
- *   <li>Block entities run in parallel only when {@link BlockEntitySafety} says their ticker
- *   touches nothing outside its own block. Hoppers, comparators, pistons and unknown mod types stay
- *   on the game thread, in vanilla order, before the parallel part starts.</li>
- *   <li>Redstone and neighbour updates stay sequential. Their behaviour <em>is</em> the order.</li>
+ *   <li>Block and fluid random ticks run in region jobs. Their callbacks may still touch shared
+ *   state through paths not intercepted by this module.</li>
+ *   <li>Block entities run in parallel only when {@link BlockEntitySafety} allows their type.
+ *   Unsafe tickers remain ordered barriers on the game thread.</li>
+ *   <li>Intercepted cross-region block writes are deferred; this is not a complete guard for
+ *   neighbour updates, entities, or other world state.</li>
  * </ul>
  *
  * <p>Writes that cross a region boundary are queued in {@link BlockWriteQueue} and applied at the
- * barrier on the game thread, which is what keeps two workers from writing one block at once.
+ * barrier on the game thread. Parallel world ticking remains opt-in until its ownership model
+ * covers all mutation paths used by these callbacks.
  */
 public final class ParallelChunkTick {
-	private static final long TIMEOUT_SECONDS = 30;
+	private static final long DEFAULT_TIMEOUT_SECONDS = 30;
 
 	private final RaceGuard guard;
+	private final long timeoutNanos;
 
 	public ParallelChunkTick(RaceGuard guard) {
+		this(guard, DEFAULT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+	}
+
+	/** Test seam for exercising timeout handling without waiting for the production deadline. */
+	public ParallelChunkTick(RaceGuard guard, long timeout, TimeUnit unit) {
 		this.guard = guard;
+		this.timeoutNanos = java.util.Objects.requireNonNull(unit, "unit").toNanos(timeout);
+
+		if (timeout <= 0 || this.timeoutNanos <= 0) {
+			throw new IllegalArgumentException("timeout must be positive");
+		}
 	}
 
 	/**
 	 * Ticks block entities off the game thread where that is safe.
 	 *
-	 * <p>The unsafe ones must already have run on the game thread before this is called; the caller
-	 * splits the list with {@link BlockEntitySafety#partition}.
+	 * <p>The caller submits one contiguous eligible run and keeps unsafe tickers as barriers in
+	 * their original positions.
 	 *
 	 * @param plan the tick plan, used for region ownership
 	 * @param grid the region grid
@@ -140,20 +151,24 @@ public final class ParallelChunkTick {
 		}
 
 		java.util.concurrent.Executor pool = AsyncSchedulerImpl.executor();
-		List<CompletableFuture<Void>> running = new ArrayList<>(regions.size());
+		List<java.util.function.Consumer<AtomicBoolean>> actions = new ArrayList<>(regions.size());
 
 		for (int region : regions) {
 			List<Integer> work = byRegion.get(region);
 			int finalOwner = region + 1;
 			int unitIndex = unitIndexFor(plan, region);
 
-			running.add(CompletableFuture.runAsync(() -> {
-				RegionContext previous = unitIndex >= 0
-						? RegionContext.push(plan, unitIndex, grid)
-						: null;
+			actions.add(cancelled -> {
+				RegionContext previous = null;
 
 				try {
+					if (unitIndex >= 0) {
+						previous = RegionContext.push(plan, unitIndex, grid);
+					}
+
 					for (int index : work) {
+						if (cancelled.get()) break;
+
 						try {
 							ticker.accept(index);
 						} catch (Throwable t) {
@@ -162,37 +177,50 @@ public final class ParallelChunkTick {
 					}
 				} finally {
 					RegionContext.restore(previous);
+					grid.release(region, finalOwner);
 				}
-			}, pool).whenComplete((ignored, throwable) -> grid.release(region, finalOwner)));
+			});
 		}
 
-		Throwable firstFailure = null;
+		ParallelTaskBatch.Result result = ParallelTaskBatch.run(pool, actions, what, timeoutNanos, TimeUnit.NANOSECONDS);
 
-		for (CompletableFuture<Void> task : running) {
+		// Claims for jobs that could not be submitted never had a worker to release them.
+		for (int i = result.submittedCount(); i < regions.size(); i++) {
+			int region = regions.get(i);
+			grid.release(region, region + 1);
+		}
+
+		if (result.outcome() == TickOutcome.SKIPPED) {
+			guard.recordFallback(0, result.failure());
+
+			return TickOutcome.SKIPPED;
+		}
+
+		if (result.outcome() == TickOutcome.PARTIAL) {
+			Throwable failure = result.failure() != null ? result.failure()
+					: new IllegalStateException("parallel " + what + " tick was interrupted");
+
+			// Workers have exited before this drain. Preserve writes already accepted by completed
+			// tickers, and keep all resulting world mutation on the game thread.
 			try {
-				task.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-			} catch (ExecutionException e) {
-				if (firstFailure == null) firstFailure = e.getCause() != null ? e.getCause() : e;
-			} catch (java.util.concurrent.TimeoutException e) {
-				if (firstFailure == null) {
-					firstFailure = new IllegalStateException("parallel " + what + " tick did not finish within "
-							+ TIMEOUT_SECONDS + "s");
-				}
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-
-				if (firstFailure == null) firstFailure = e;
+				writes.drain(failures);
+			} catch (Throwable drainFailure) {
+				if (drainFailure != failure) failure.addSuppressed(drainFailure);
 			}
-		}
 
-		if (firstFailure != null) {
-			guard.recordFallback(0, firstFailure);
+			guard.recordPartial(0, failure);
 
 			return TickOutcome.PARTIAL;
 		}
 
 		// cross-region block changes apply on the game thread, collapsed per position
-		writes.drain(failures);
+		try {
+			writes.drain(failures);
+		} catch (Throwable failure) {
+			guard.recordPartial(0, failure);
+
+			return TickOutcome.PARTIAL;
+		}
 
 		guard.recordParallelSuccess(0);
 

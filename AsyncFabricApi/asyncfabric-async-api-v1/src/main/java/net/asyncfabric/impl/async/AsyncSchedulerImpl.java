@@ -87,8 +87,7 @@ public final class AsyncSchedulerImpl {
 
 	/**
 	 * Joins futures without cancelling the survivors. {@link CompletableFuture#allOf}
-	 * stops propagating as soon as one input fails, which would hide the listeners that
-	 * did run; this keeps waiting for all of them and reports the first failure after.
+	 * waits for every input and completes exceptionally after that barrier if any input failed.
 	 */
 	public static CompletableFuture<Void> joinAll(Collection<? extends CompletableFuture<?>> futures) {
 		if (futures.isEmpty()) {
@@ -98,8 +97,7 @@ public final class AsyncSchedulerImpl {
 		List<CompletableFuture<?>> inputs = new ArrayList<>(futures);
 		CompletableFuture<Void> all = CompletableFuture.allOf(inputs.toArray(CompletableFuture[]::new));
 
-		// allOf already fails fast on the first failure, but the remaining futures keep
-		// running; swallow their failure so nothing is logged as uncaught
+		// Observe individual failures without changing the source futures or aggregate result.
 		for (CompletableFuture<?> future : inputs) {
 			future.exceptionally(throwable -> null);
 		}

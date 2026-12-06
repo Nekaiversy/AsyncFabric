@@ -32,10 +32,9 @@ import net.asyncfabric.impl.async.AsyncAwait;
 /**
  * Fires the async lifecycle events next to the synchronous ones.
  *
- * <p>Both injections sit at the same points as
- * {@code net.asyncfabric.mixin.event.lifecycle.MinecraftServerMixin} but use
- * {@code shift = AFTER} to run after the synchronous event, so sync behaviour and
- * listener ordering are unchanged.
+ * <p>These hooks use the corresponding server lifecycle anchors. Their relative order with
+ * synchronous events injected by another mixin is not a separate ordering guarantee. Each waited
+ * async stage has its own completion barrier through {@link AsyncAwait}.
  */
 @Mixin(MinecraftServer.class)
 public abstract class MinecraftServerMixin {
@@ -60,8 +59,9 @@ public abstract class MinecraftServerMixin {
 	@Inject(at = @At("TAIL"), method = "stopServer")
 	private void asyncServerStopped(CallbackInfo info) {
 		MinecraftServer server = (MinecraftServer) (Object) this;
-		// do not block here: the process is already shutting down
-		AsyncServerLifecycleEvents.SERVER_STOPPED.invoker().onServerStopped(server);
+		// Workers are daemon threads: give final listeners a bounded completion barrier
+		// before the server thread exits. This also services their game-thread handoffs.
+		AsyncAwait.blockOn(AsyncServerLifecycleEvents.SERVER_STOPPED.invoker().onServerStopped(server), "SERVER_STOPPED", server);
 	}
 
 	@Inject(at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;tickChildren(Ljava/util/function/BooleanSupplier;)V"), method = "tickServer")

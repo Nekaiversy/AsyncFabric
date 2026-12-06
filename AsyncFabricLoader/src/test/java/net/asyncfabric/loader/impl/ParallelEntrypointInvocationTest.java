@@ -139,18 +139,46 @@ class ParallelEntrypointInvocationTest {
 	}
 
 	@Test
-	void entrypointsAreConstructedOnTheCallingThread() {
+	void entrypointInstancesAreConstructedOnWorkerThreads() {
 		List<FakeContainer> containers = containers(4);
 		Thread caller = Thread.currentThread();
 		Set<String> constructionThreads = ConcurrentHashMap.newKeySet();
+		AtomicInteger constructed = new AtomicInteger();
 
 		for (FakeContainer container : containers) {
-			container.constructionThread = constructionThreads::add;
+			container.constructionThread = threadName -> {
+				constructionThreads.add(threadName);
+				constructed.incrementAndGet();
+			};
 		}
 
 		AsyncFabricLoaderImpl.invokeEntrypointsParallel("main", containers, id -> { });
 
-		assertEquals(caller.getName(), constructionThreads.iterator().next());
+		assertEquals(containers.size(), constructed.get());
+		assertTrue(!constructionThreads.isEmpty());
+		assertTrue(!constructionThreads.contains(caller.getName()), "entrypoint constructors must run off the loading thread");
+	}
+
+	@Test
+	void constructionFailuresDoNotAbandonOtherEntrypoints() {
+		List<FakeContainer> containers = containers(4);
+		AtomicInteger invoked = new AtomicInteger();
+
+		for (FakeContainer container : containers) {
+			if (container.id % 2 == 0) {
+				container.constructionThread = threadName -> {
+					throw new IllegalStateException("constructor " + container.id);
+				};
+			}
+		}
+
+		RuntimeException thrown = assertThrows(RuntimeException.class, () ->
+				AsyncFabricLoaderImpl.invokeEntrypointsParallel("main", containers, id -> invoked.incrementAndGet()));
+
+		assertEquals(2, invoked.get(), "successful entrypoints must be joined despite another constructor failing");
+		assertEquals(1, thrown.getSuppressed().length, "both construction failures must be reported");
+		assertEquals("constructor 0", rootCause(thrown).getMessage(), "failure order must follow registration order");
+		assertEquals("constructor 2", rootCause(thrown.getSuppressed()[0]).getMessage());
 	}
 
 	private static RuntimeException rootCause(Throwable t) {

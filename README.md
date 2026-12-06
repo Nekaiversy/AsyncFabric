@@ -1,6 +1,6 @@
 # AsyncFabric
 
-Fork of [Fabric](https://fabricmc.net) split into two projects:
+An experimental fork of [Fabric](https://fabricmc.net), maintained by [Nekaiversy](https://github.com/Nekaiversy). This repository contains two independent Gradle builds:
 
 | Project | Upstream | Purpose |
 | --- | --- | --- |
@@ -71,35 +71,42 @@ they are dependencies rather than mods the player installed.
 
 Requires JDK 21+ (loader) / JDK 25 (API, `release = 25`). JDK 25 is installed here.
 
+On Windows, run from this directory:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File _tools/verify.ps1
+```
+
+The script builds and publishes the loader before building the API. Use
+`-Project Loader` or `-Project Api` for one repository. It limits Gradle to two
+workers, uses `--no-daemon`, and places the build in a Windows Job Object so
+child processes are terminated on completion, failure, timeout, or termination
+of the wrapper process. Each build writes its log under that repository's `build/`.
+The API verification packages classtweaker providers before the full build,
+checks its build logic, and validates nested module declarations against the
+contents of the aggregate and testmod archives.
+
 Loaders must be published locally first — the API consumes it from `mavenLocal()`:
 
 ```bash
 cd AsyncFabricLoader
-./gradlew build publishToMavenLocal -x javadoc
+./gradlew build publishToMavenLocal -x javadoc --no-daemon
 
 cd ../AsyncFabricApi
-./gradlew build -x javadoc
+bash ./build-api.sh
 ```
 
 Artifacts:
 
-- `AsyncFabricLoader/build/libs/asyncfabric-loader-<version>-signed.jar`
+- `AsyncFabricLoader/build/libs/asyncfabric-loader-<version>.jar` and matching `.json` metadata
 - `AsyncFabricApi/build/libs/asyncfabric-api-<version>.jar` (aggregate, nests all modules)
 
 ## Syncing with upstream
 
-Each project keeps the original repository as the `upstream` remote and holds
-fork work on the `asyncfabric` branch:
-
-```bash
-cd AsyncFabricLoader
-git fetch upstream
-git rebase upstream/master
-
-cd ../AsyncFabricApi
-git fetch upstream
-git rebase upstream/26.3
-```
+The two project directories share this repository's Git history. Keep upstream
+merges in a separate upstream checkout and import reviewed changes into the
+corresponding directory; do not rebase this monorepo onto either upstream. See
+[FORK.md](FORK.md) for the integration and release workflow.
 
 Expect conflicts on package moves. The migration is scripted in
 `_tools/rebrand.py` (loader) and `_tools/rebrand_api.py` (API); re-running them
@@ -113,14 +120,38 @@ conflict-resolution drill and the full list of protected contracts.
 In this environment that fails, so both projects are built with `-x javadoc`.
 Jars for IDE/dev use are unaffected.
 
-## Roadmap
+## Async work
 
-Rebranding is complete and both projects build. The async work is the next
-phase and is **not implemented yet**:
+Async support is partially implemented; the project name does not mean that
+all loader, API, or Minecraft work runs asynchronously.
 
-- Async mod discovery/resolution in the loader (`ModDiscoverer` already runs
-  discovery on a `ForkJoinPool`; resolution and entrypoint init are sequential).
-- Async entrypoints and an async event bus in the API.
+The loader uses worker pools for candidate enumeration and mod-jar scanning,
+classpath library classification, and entrypoint construction/invocation. Its
+startup pipeline still has required completion barriers before resolution,
+remapping, and game launch. Candidate enumeration and scanning share the
+configured discovery timeout.
+
+The API includes `asyncfabric-async-api-v1`, with a scheduler, future-based
+ordered and parallel events, and lifecycle/tick events. Ordinary `Event`
+callbacks run on the emitting thread unless their listener interface explicitly
+opts into `@EventDispatch(EventThreadMode.AUTO)` after a thread-safety audit.
+Parallel server-side entity, chunk, and selected block-entity ticking is
+experimental and opt-in with `-Dasyncfabric.world.parallel=true`; unsafe block
+entities and order-sensitive world work remain on the game thread.
+Block-entity types require explicit `BlockEntitySafety.registerSafe` registration;
+a `minecraft:` namespace alone does not make a ticker safe.
+
+Use `AsyncEvent` when the caller can continue from a future instead of waiting
+for listeners. `AUTO` dispatches opted-in `void` listeners on workers and waits
+at each phase; value-returning listeners stay inline.
+
+World state remains on the game thread unless its ownership and failure paths
+are covered by a tested parallel path. Parallel entity ticking still needs a
+complete guard for world and cross-entity mutations before it is safe to enable
+by default.
+
+See [ASYNC_AUDIT.md](ASYNC_AUDIT.md) for the verified execution paths, fixes,
+remaining ownership limits, and reproduction commands.
 
 ## License
 

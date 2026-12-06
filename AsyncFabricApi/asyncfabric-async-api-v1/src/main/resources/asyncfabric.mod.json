@@ -6,9 +6,9 @@
   "environment": "*",
   "license": "Apache-2.0",
   "contact": {
-    "homepage": "https://github.com/AsyncFabric/AsyncFabricApi",
-    "issues": "https://github.com/AsyncFabric/AsyncFabricApi/issues",
-    "sources": "https://github.com/AsyncFabric/AsyncFabricApi"
+    "homepage": "https://github.com/Nekaiversy/AsyncFabric/tree/master/AsyncFabricApi",
+    "issues": "https://github.com/Nekaiversy/AsyncFabric/issues",
+    "sources": "https://github.com/Nekaiversy/AsyncFabric/tree/master/AsyncFabricApi"
   },
   "authors": [
     "AsyncFabric"

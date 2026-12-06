@@ -16,37 +16,48 @@
 
 package net.asyncfabric.mixin.async.world;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 
+import net.asyncfabric.impl.async.AsyncSchedulerImpl;
+import net.asyncfabric.impl.async.world.BlockEntitySafety;
+import net.asyncfabric.impl.async.world.OrderedTickBatch;
 import net.asyncfabric.impl.async.world.ParallelWorldTick;
 import net.asyncfabric.impl.async.world.RegionContext;
 
 /**
  * Routes block writes made from a worker thread through the tick's write queue.
  *
- * <p>A worker ticking random block ticks will sometimes want to change a block. Writing directly
- * would mutate state owned by another region, which is the race that corrupts a save. Writing inside
- * the worker's own region is fine and stays direct; anything else is queued and applied at the
- * barrier on the game thread.
+ * <p>Intercepted block writes outside a worker's region are queued at the barrier. A direct write
+ * inside the region may still trigger effects outside it; this is one of the reasons parallel world
+ * ticking is experimental and disabled by default.
  *
  * <p>The return value is {@code true} because callers branch on it — grow the plant, play the sound,
  * place the item — and refusing would make them skip work that will in fact happen. That is the
- * deliberate trade: a correct answer is impossible before the write occurs, and a deferred write
- * that the caller believes succeeded is the only behaviour that keeps the world consistent.
+ * experimental trade: a deferred write cannot reproduce the exact synchronous return contract or
+ * all of vanilla's intermediate side effects.
  */
 @Mixin(Level.class)
 public abstract class LevelMixin implements net.asyncfabric.impl.async.world.BlockEntityTickerList {
+	@Unique
+	private final ThreadLocal<OrderedTickBatch<TickingBlockEntity>> asyncfabricBlockEntityBatch = new ThreadLocal<>();
+
 	/** Vanilla's active ticker list. */
 	@Shadow
 	protected java.util.List<TickingBlockEntity> blockEntityTickers;
@@ -110,33 +121,72 @@ public abstract class LevelMixin implements net.asyncfabric.impl.async.world.Blo
 		info.setReturnValue(ParallelWorldTick.workerRandom((Level) (Object) this));
 	}
 
+	/** Keeps vanilla's coordinate masks without mutating the level's shared randValue LCG. */
+	@Inject(method = "getBlockRandomPos(IIII)Lnet/minecraft/core/BlockPos;", at = @At("HEAD"), cancellable = true)
+	private void asyncfabricWorkerBlockRandomPos(int x, int y, int z, int yMask,
+			CallbackInfoReturnable<BlockPos> info) {
+		if (RegionContext.current() == null) return;
+
+		int bits = ParallelWorldTick.workerRandom((Level) (Object) this).nextInt() >> 2;
+		info.setReturnValue(new BlockPos(x + (bits & 15), y + ((bits >> 16) & yMask),
+				z + ((bits >> 8) & 15)));
+	}
+
 	/**
-	 * Runs this level's block entity ticks in parallel where that is safe.
+	 * Opens a batch around vanilla's loop without replacing its freeze, removal or eligibility checks.
 	 *
-	 * <p>Vanilla's own loop is cancelled only when the replacement ticked every ticker. When parallel
-	 * ticking is off, or there is nothing worth parallelising, this returns without cancelling and
-	 * vanilla's loop runs unchanged.
+	 * <p>The scope is always removed on failure. Nested calls flush the outer run first and use the
+	 * ordinary loop; workers never open a second parallel batch on the same pool.
 	 */
-	@Inject(method = "tickBlockEntities", at = @At("HEAD"), cancellable = true)
-	private void asyncfabricParallelBlockEntities(CallbackInfo info) {
-		// tickBlockEntities only runs server-side; this keeps a client call from reaching a
-		// server-only path
-		Object self = this;
+	@WrapMethod(method = "tickBlockEntities")
+	private void asyncfabricBlockEntityScope(Operation<Void> original) {
+		OrderedTickBatch<TickingBlockEntity> previous = asyncfabricBlockEntityBatch.get();
 
-		if (!(self instanceof net.minecraft.server.level.ServerLevel)) return;
+		if (previous != null && !previous.flush()) return;
 
-		net.minecraft.server.level.ServerLevel level = (net.minecraft.server.level.ServerLevel) self;
+		asyncfabricBlockEntityBatch.remove();
 
-		if (!ParallelWorldTick.isEnabled()) return;
+		try {
+			Object self = this;
 
-		java.util.List<TickingBlockEntity> tickers = ParallelWorldTick.collectBlockEntityTickers(level);
+			if (previous == null && self instanceof ServerLevel level && ParallelWorldTick.isEnabled()
+					&& !AsyncSchedulerImpl.isWorkerThread()) {
+				asyncfabricBlockEntityBatch.set(new OrderedTickBatch<>(
+						ticker -> BlockEntitySafety.isSafe(ticker.getType()),
+						tickers -> ParallelWorldTick.tickBlockEntities(level, tickers, TickingBlockEntity::tick),
+						ticker -> {
+							if (!ticker.isRemoved()) ticker.tick();
+						}));
+			}
 
-		if (tickers == null || tickers.size() < 2) return;
+			original.call();
+		} finally {
+			if (previous == null) {
+				asyncfabricBlockEntityBatch.remove();
+			} else {
+				asyncfabricBlockEntityBatch.set(previous);
+			}
+		}
+	}
 
-		ParallelWorldTick.tickBlockEntities(level, tickers, TickingBlockEntity::tick);
+	@Redirect(method = "tickBlockEntities", at = @At(value = "INVOKE",
+			target = "Lnet/minecraft/world/level/block/entity/TickingBlockEntity;tick()V"))
+	private void asyncfabricDispatchBlockEntity(TickingBlockEntity ticker) {
+		OrderedTickBatch<TickingBlockEntity> batch = asyncfabricBlockEntityBatch.get();
 
-		// the replacement ticked every ticker and did vanilla's removal bookkeeping; letting the
-		// original loop run as well would tick them twice
-		info.cancel();
+		if (batch == null) {
+			ticker.tick();
+		} else {
+			batch.accept(ticker);
+		}
+	}
+
+	// Flush while tickingBlockEntities is still true so newly registered tickers remain pending.
+	@Inject(method = "tickBlockEntities", at = @At(value = "FIELD",
+			target = "Lnet/minecraft/world/level/Level;tickingBlockEntities:Z", opcode = Opcodes.PUTFIELD, ordinal = 1))
+	private void asyncfabricFinishBlockEntityBatch(CallbackInfo info) {
+		OrderedTickBatch<TickingBlockEntity> batch = asyncfabricBlockEntityBatch.get();
+
+		if (batch != null) batch.flush();
 	}
 }

@@ -79,10 +79,9 @@ public final class AsyncScheduler {
 	/**
 	 * Joins several futures into one void future that completes when all of them did.
 	 *
-	 * <p>Unlike {@link CompletableFuture#allOf}, a failure in one future does not cancel
-	 * the others: they all run to completion, and the returned future completes
-	 * exceptionally with the first failure afterwards. This keeps one misbehaving
-	 * listener from starving the rest.
+	 * <p>Like {@link CompletableFuture#allOf}, this waits for every input without cancelling
+	 * the others when one fails. The returned future completes exceptionally if any input
+	 * failed; it does so only after all inputs have completed.
 	 *
 	 * @param futures the futures to join
 	 * @return a future completing when every input future finished

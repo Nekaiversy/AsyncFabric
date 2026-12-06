@@ -29,7 +29,9 @@ import org.junit.jupiter.api.Test;
 import net.minecraft.resources.Identifier;
 
 import net.asyncfabric.api.event.Event;
+import net.asyncfabric.api.event.EventDispatch;
 import net.asyncfabric.api.event.EventFactory;
+import net.asyncfabric.api.event.EventThreadMode;
 
 /**
  * Guards the ordering contract that parallel dispatch must not break.
@@ -170,6 +172,7 @@ class EventPhaseOrderingTest {
 		assertEquals("first phase failure", thrown.getMessage());
 	}
 
+	@EventDispatch(EventThreadMode.AUTO)
 	@FunctionalInterface
 	interface Listener {
 		void onTest();

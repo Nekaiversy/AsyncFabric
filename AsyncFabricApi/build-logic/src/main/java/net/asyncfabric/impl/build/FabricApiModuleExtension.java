@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 
 import groovy.util.Node;
+import net.fabricmc.loom.api.LoomGradleExtensionAPI;
 import org.gradle.api.Project;
 import org.gradle.api.file.FileCollection;
 import org.gradle.api.plugins.JavaPluginExtension;
@@ -32,8 +33,6 @@ import org.gradle.api.publish.maven.MavenPublication;
 import org.gradle.api.tasks.SourceSet;
 import org.gradle.api.tasks.SourceSetContainer;
 import org.gradle.api.tasks.compile.JavaCompile;
-
-import net.fabricmc.loom.api.LoomGradleExtensionAPI;
 
 public class FabricApiModuleExtension {
 	private final Project project;

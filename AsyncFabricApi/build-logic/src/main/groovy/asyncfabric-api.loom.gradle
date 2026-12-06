@@ -40,10 +40,7 @@ tasks.withType(ProcessResources).configureEach {
 
 		if (asyncManifest.exists()) {
 			def legacyManifest = new File(resourcesDir, "fabric.mod.json")
-
-			if (!legacyManifest.exists()) {
-				legacyManifest.bytes = asyncManifest.bytes
-			}
+			legacyManifest.bytes = asyncManifest.bytes
 		}
 	}
 }

@@ -19,9 +19,9 @@ package net.asyncfabric.api.event;
 /**
  * Where the listeners of an event run.
  *
- * <p>AsyncFabric runs event listeners on worker threads by default: mods are written for this
- * platform and are expected to be thread-safe, so no annotation is needed to get parallelism.
- * The default is {@link #AUTO}.
+ * <p>Events run on the emitting thread by default, preserving Fabric's thread-affinity contract.
+ * An event may opt into {@link #AUTO} only after its listeners' thread-safety and ordering
+ * requirements have been audited.
  *
  * <p>Some events can only be handled on a specific thread — anything that touches the render
  * pipeline, the OpenGL context or per-frame client state must run on the client thread, and
@@ -32,12 +32,13 @@ package net.asyncfabric.api.event;
  */
 public enum EventThreadMode {
 	/**
-	 * Listeners run in parallel on the dispatch pool, and the emitting thread waits for all of
-	 * them before continuing.
+	 * Listeners run on the dispatch pool (concurrently when a phase has multiple listeners), and
+	 * the emitting thread waits for the phase to finish before continuing.
 	 *
-	 * <p>This is the default. Use it for any listener that does not touch game state directly;
-	 * listeners that need the game thread hand work over with
-	 * {@code net.asyncfabric.api.async.v1.GameThread}.
+	 * <p>This mode is opt-in. Use it only when every listener is safe to run concurrently and does
+	 * not depend on the emitting thread. A listener must not wait for work queued back onto that
+	 * thread: this synchronous event's barrier does not service its task queue. Use a future-based
+	 * async event when a listener needs to await a game-thread hand-off.
 	 */
 	AUTO,
 

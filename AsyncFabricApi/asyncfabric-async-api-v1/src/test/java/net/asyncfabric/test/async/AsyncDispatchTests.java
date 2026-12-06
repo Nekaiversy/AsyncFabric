@@ -20,7 +20,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -30,8 +32,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import net.asyncfabric.api.async.v1.AsyncScheduler;
+import net.asyncfabric.impl.async.AsyncAwait;
 import net.asyncfabric.impl.async.AsyncDispatch;
 import net.asyncfabric.impl.async.AsyncSchedulerImpl;
+import net.asyncfabric.impl.async.ListenerFailures;
 
 /**
  * Proves that dispatch really moves work off the calling thread.
@@ -163,36 +167,215 @@ public class AsyncDispatchTests {
 				"calls during an unfinished batch must be skipped and counted");
 	}
 
+	@Test
+	public void testParallelFailureWaitsForHealthyListeners() throws Exception {
+		CompletableFuture<Void> healthy = new CompletableFuture<>();
+		CountDownLatch started = new CountDownLatch(2);
+		CompletableFuture<Void> batch = AsyncDispatch.parallel("failed_batch", new Handler[] {
+				() -> {
+					started.countDown();
+					throw new IllegalStateException("listener body failed");
+				},
+				() -> {
+					started.countDown();
+					return healthy;
+				}
+		}, Handler::handle);
+
+		try {
+			Assertions.assertTrue(started.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+			Assertions.assertFalse(batch.isDone(), "a failed callback must not abandon healthy in-flight listeners");
+		} finally {
+			healthy.complete(null);
+		}
+
+		CompletionException failure = Assertions.assertThrows(CompletionException.class, batch::join);
+		Assertions.assertEquals("listener body failed", failure.getCause().getMessage());
+		Assertions.assertEquals(1, ListenerFailures.count("failed_batch"));
+	}
+
+	@Test
+	public void testOrderedFailureSkipsLaterListeners() {
+		AtomicInteger laterCalls = new AtomicInteger();
+		CompletableFuture<Void> batch = AsyncDispatch.chainAll(new Handler[] {
+				() -> CompletableFuture.failedFuture(new IllegalStateException("ordered failure")),
+				() -> {
+					laterCalls.incrementAndGet();
+					return CompletableFuture.completedFuture(null);
+				}
+		}, Handler::handle);
+
+		CompletionException failure = Assertions.assertThrows(CompletionException.class, batch::join);
+		Assertions.assertEquals("ordered failure", failure.getCause().getMessage());
+		Assertions.assertEquals(0, laterCalls.get());
+		Assertions.assertEquals(1, ListenerFailures.count("ordered_async_event"));
+	}
+
+	@Test
+	public void testCancellingOrderedDispatchSkipsPendingListenersWithoutCancellingRunningWork() throws Exception {
+		CompletableFuture<Void> running = new CompletableFuture<>();
+		CountDownLatch entered = new CountDownLatch(1);
+		AtomicInteger laterCalls = new AtomicInteger();
+		CompletableFuture<Void> batch = AsyncDispatch.chainAll(new Handler[] {
+				() -> {
+					entered.countDown();
+					return running;
+				},
+				() -> {
+					laterCalls.incrementAndGet();
+					return CompletableFuture.completedFuture(null);
+				}
+		}, Handler::handle);
+
+		try {
+			Assertions.assertTrue(entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+			Assertions.assertTrue(batch.cancel(true));
+			AsyncAwait.blockOn(batch, "cancelled lifecycle", null);
+			Assertions.assertTrue(batch.isCancelled());
+			Assertions.assertFalse(running.isDone(), "cancelling the dispatch must not cancel a callback's work");
+			running.complete(null);
+			// The observer is already cancelled, so wait for the private chain to either reject
+			// the pending callback or (incorrectly) admit it after the running work completes.
+			timeUntil(() -> ListenerFailures.count("ordered_async_event") != 0 || laterCalls.get() != 0, 5_000);
+			Assertions.assertEquals(0, laterCalls.get(), "cancelled lifecycle stages must not start remaining listeners");
+			Assertions.assertEquals(1, ListenerFailures.count("ordered_async_event"), "the private chain must finish skipping pending work");
+		} finally {
+			running.complete(null);
+		}
+	}
+
+	@Test
+	public void testTickGateOpensAgainAfterListenerFailure() {
+		AtomicInteger calls = new AtomicInteger();
+		Handler[] listeners = {
+				() -> {
+					if (calls.incrementAndGet() == 1) {
+						return CompletableFuture.failedFuture(new IllegalStateException("first tick failed"));
+					}
+
+					return CompletableFuture.completedFuture(null);
+				}
+		};
+
+		CompletableFuture<Void> first = AsyncDispatch.gatedParallel("failed_tick", listeners, Handler::handle);
+		Assertions.assertThrows(CompletionException.class, first::join);
+		AsyncDispatch.gatedParallel("failed_tick", listeners, Handler::handle).join();
+		Assertions.assertEquals(2, calls.get(), "a failed tick batch must release its gate");
+		Assertions.assertEquals(0, AsyncDispatch.dropped("failed_tick"));
+	}
+
+	@Test
+	public void testRejectedSubmissionDoesNotLeaveTickGateClosed() {
+		((ExecutorService) AsyncScheduler.executor()).shutdown();
+		Handler[] listeners = { () -> CompletableFuture.completedFuture(null) };
+		CompletableFuture<Void> rejected = AsyncDispatch.gatedParallel("rejected_tick", listeners, Handler::handle);
+		Assertions.assertThrows(CompletionException.class, rejected::join);
+		Assertions.assertEquals(1, ListenerFailures.count("rejected_tick"));
+
+		AsyncSchedulerImpl.shutdown();
+		AtomicInteger calls = new AtomicInteger();
+		AsyncDispatch.gatedParallel("rejected_tick", new Handler[] {
+				() -> {
+					calls.incrementAndGet();
+					return CompletableFuture.completedFuture(null);
+				}
+		}, Handler::handle).join();
+
+		Assertions.assertEquals(1, calls.get(), "executor rejection must release the gate for a subsequent batch");
+		Assertions.assertEquals(0, AsyncDispatch.dropped("rejected_tick"));
+	}
+
+	@Test
+	public void testCancellingTickObserverDoesNotReleaseOrPermanentlyCloseItsGate() throws Exception {
+		CountDownLatch entered = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		CountDownLatch bodyExited = new CountDownLatch(1);
+		AtomicInteger calls = new AtomicInteger();
+		Handler[] listeners = {
+				() -> {
+					calls.incrementAndGet();
+					entered.countDown();
+
+					try {
+						release.await();
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					} finally {
+						bodyExited.countDown();
+					}
+
+					return CompletableFuture.completedFuture(null);
+				}
+		};
+		CompletableFuture<Void> observer = AsyncDispatch.gatedParallel("cancelled_tick", listeners, Handler::handle);
+
+		try {
+			Assertions.assertTrue(entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+			Assertions.assertTrue(observer.cancel(true));
+			AsyncDispatch.gatedParallel("cancelled_tick", listeners, Handler::handle).join();
+			Assertions.assertEquals(1, calls.get(), "observer cancellation must not overlap the active callback");
+			Assertions.assertEquals(1, AsyncDispatch.dropped("cancelled_tick"));
+		} finally {
+			release.countDown();
+		}
+
+		Assertions.assertTrue(bodyExited.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+		// The body-exit signal precedes future completion. Poll only until its completion stage
+		// releases the gate, rather than assuming the waiter always wins that scheduling race.
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+
+		while (calls.get() == 1 && System.nanoTime() < deadline) {
+			AsyncDispatch.gatedParallel("cancelled_tick", listeners, Handler::handle).join();
+		}
+
+		Assertions.assertEquals(2, calls.get(), "the private completion must reopen a cancelled observer's gate");
+	}
+
 	/**
 	 * Listeners must run concurrently with each other.
 	 *
 	 * <p>Asserted by overlap, not by wall clock: three listeners rendezvous on a barrier that only
 	 * opens when all of them are inside the listener body. A timeline assertion ("must finish in
 	 * under N ms") also fails when the machine is simply busy, which says nothing about the code.
+	 * The fixture explicitly requests three workers so it also runs on machines with fewer cores.
 	 */
 	@Test
 	public void testParallelIsConcurrent() {
-		Handler[] listeners = new Handler[3];
-		java.util.concurrent.CyclicBarrier overlap = new java.util.concurrent.CyclicBarrier(listeners.length);
-		java.util.concurrent.atomic.AtomicInteger overlapped = new java.util.concurrent.atomic.AtomicInteger();
+		String previousThreads = System.getProperty(AsyncScheduler.THREADS_PROPERTY);
+		AsyncSchedulerImpl.shutdown();
 
-		for (int i = 0; i < listeners.length; i++) {
-			listeners[i] = () -> {
-				try {
-					overlap.await(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-					overlapped.incrementAndGet();
-				} catch (Exception e) {
-					// a timeout means the listeners did not actually overlap
-				}
+		try {
+			System.setProperty(AsyncScheduler.THREADS_PROPERTY, "3");
+			Handler[] listeners = new Handler[3];
+			java.util.concurrent.CyclicBarrier overlap = new java.util.concurrent.CyclicBarrier(listeners.length);
+			java.util.concurrent.atomic.AtomicInteger overlapped = new java.util.concurrent.atomic.AtomicInteger();
 
-				return CompletableFuture.completedFuture(null);
-			};
+			for (int i = 0; i < listeners.length; i++) {
+				listeners[i] = () -> {
+					try {
+						overlap.await(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+						overlapped.incrementAndGet();
+					} catch (Exception e) {
+						// a timeout means the listeners did not actually overlap
+					}
+
+					return CompletableFuture.completedFuture(null);
+				};
+			}
+
+			AsyncDispatch.parallel("test", listeners, Handler::handle).join();
+
+			Assertions.assertEquals(listeners.length, overlapped.get(),
+					"listeners did not run at the same time");
+		} finally {
+			AsyncSchedulerImpl.shutdown();
+
+			if (previousThreads == null) {
+				System.clearProperty(AsyncScheduler.THREADS_PROPERTY);
+			} else {
+				System.setProperty(AsyncScheduler.THREADS_PROPERTY, previousThreads);
+			}
 		}
-
-		AsyncDispatch.parallel("test", listeners, Handler::handle).join();
-
-		Assertions.assertEquals(listeners.length, overlapped.get(),
-				"listeners did not run at the same time");
 	}
 
 	/** Pool size honours the system property. */

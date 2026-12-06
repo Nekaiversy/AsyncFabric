@@ -66,7 +66,7 @@ public abstract class MinecraftMixin {
 	@Inject(at = @At(value = "INVOKE", target = "Lorg/slf4j/Logger;info(Ljava/lang/String;)V", shift = At.Shift.AFTER), method = "exitWorldAndClose")
 	private void asyncClientStopping(CallbackInfo info) {
 		Minecraft client = (Minecraft) (Object) this;
-		AsyncClientLifecycleEvents.CLIENT_STOPPING.invoker().onClientStopping(client);
+		AsyncAwait.blockOn(AsyncClientLifecycleEvents.CLIENT_STOPPING.invoker().onClientStopping(client), "CLIENT_STOPPING", client);
 	}
 
 	@Inject(at = @At("HEAD"), method = "tick")

@@ -33,16 +33,15 @@ import java.util.function.Supplier;
  * queued, the caller is told "yes, accepted", and the real write happens on the game thread at the
  * barrier.
  *
- * <p>Two rules keep this from corrupting anything:
+ * <p>The queue follows two policies:
  *
  * <ul>
  *   <li><b>Spatial ownership is checked first.</b> A write inside the calling region's own chunks
  *   is applied immediately, by that region's own thread. Only writes that cross into another
  *   region get queued. This keeps the common case cheap and exact.</li>
- *   <li><b>Last write wins per position, first attribution wins for the return value.</b> If two
- *   regions both write the same block in one tick, the later queue entry overwrites the earlier
- *   one at apply time — which is the same outcome vanilla's single thread would produce — and the
- *   position is applied once, not twice.</li>
+ *   <li><b>Last write wins per position.</b> If two regions write the same block in one tick, the
+ *   later queue entry replaces the earlier one. The final position is applied once; intermediate
+ *   writes and their side effects are not reproduced.</li>
  * </ul>
  */
 public final class BlockWriteQueue {
@@ -58,12 +57,12 @@ public final class BlockWriteQueue {
 	 * @return {@code true} always — the contract callers depend on is "accepted, will apply"
 	 */
 	public boolean submit(long packedPos, Runnable write) {
-		if (!accepting.get()) {
-			throw new IllegalStateException("block writes are no longer accepted; the tick reached "
-					+ "its barrier and a listener is writing from a stale thread");
-		}
-
 		synchronized (queue) {
+			if (!accepting.get()) {
+				throw new IllegalStateException("block writes are no longer accepted; the tick reached "
+						+ "its barrier and a listener is writing from a stale thread");
+			}
+
 			queue.add(new Entry(sequence.getAndIncrement(), packedPos, write));
 		}
 
@@ -92,18 +91,21 @@ public final class BlockWriteQueue {
 	/**
 	 * Runs every queued write on the calling thread.
 	 *
-	 * <p>Writes for the same position are collapsed to the last one: applying an earlier state and
-	 * then the later one would fire two updates where vanilla fires one, which is how a redstone
-	 * line ends up evaluating twice.
+	 * <p>Writes for the same position are collapsed to the last one, with surviving writes applied in
+	 * their submission order. Collapsing intermediate states also removes their side effects; this
+	 * is a deferred-write policy, not an equivalent replacement for vanilla's immediate writes.
+	 *
+	 * <p>The caller must join every producer before draining. This queue accepts work again after a
+	 * drain, so its accepting flag does not protect against a producer that outlives its tick.
 	 *
 	 * @param failureHandler receives failures; one broken write must not strand the rest
 	 */
 	public void drain(Consumer<Throwable> failureHandler) {
-		accepting.set(false);
-
 		List<Entry> pending;
 
 		synchronized (queue) {
+			accepting.set(false);
+
 			if (queue.isEmpty()) {
 				accepting.set(true);
 
@@ -120,6 +122,7 @@ public final class BlockWriteQueue {
 		java.util.Map<Long, Entry> lastPerPosition = new java.util.LinkedHashMap<>();
 
 		for (Entry entry : pending) {
+			lastPerPosition.remove(entry.position);
 			lastPerPosition.put(entry.position, entry);
 		}
 

@@ -82,8 +82,7 @@ class BlockWriteSafetyTest {
 
 	@Test
 	void samePositionCollapsesToTheLastWrite() {
-		// two regions both changing one block in the same tick: vanilla would end with the second
-		// state and fire one update, so collapsing must do the same
+		// This queue deliberately keeps the final state, not every intermediate side effect.
 		BlockWriteQueue queue = new BlockWriteQueue();
 		List<String> states = new ArrayList<>();
 
@@ -108,6 +107,61 @@ class BlockWriteSafetyTest {
 
 		assertEquals(2, written.size(), "two blocks, two writes");
 		assertTrue(written.containsAll(List.of(1L, 2L)));
+	}
+
+	@Test
+	void survivingWritesKeepTheirLastSubmissionOrder() {
+		BlockWriteQueue queue = new BlockWriteQueue();
+		List<String> written = new ArrayList<>();
+
+		queue.submit(1L, () -> written.add("first A"));
+		queue.submit(2L, () -> written.add("B"));
+		queue.submit(1L, () -> written.add("last A"));
+		queue.drain(t -> { });
+
+		assertEquals(List.of("B", "last A"), written);
+	}
+
+	@Test
+	void concurrentSubmissionDuringDrainIsRejected() throws Exception {
+		BlockWriteQueue queue = new BlockWriteQueue();
+		CountDownLatch draining = new CountDownLatch(1);
+		CountDownLatch submitted = new CountDownLatch(1);
+		ExecutorService producer = Executors.newSingleThreadExecutor();
+		AtomicInteger rejected = new AtomicInteger();
+
+		try {
+			producer.execute(() -> {
+				try {
+					if (!draining.await(2, TimeUnit.SECONDS)) return;
+
+					queue.submit(2L, () -> { });
+				} catch (IllegalStateException e) {
+					rejected.incrementAndGet();
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				} finally {
+					submitted.countDown();
+				}
+			});
+			queue.submit(1L, () -> {
+				draining.countDown();
+
+				try {
+					assertTrue(submitted.await(2, TimeUnit.SECONDS));
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					throw new AssertionError(e);
+				}
+			});
+			queue.drain(t -> {
+				throw new AssertionError(t);
+			});
+			assertEquals(1, rejected.get());
+			assertTrue(queue.isEmpty());
+		} finally {
+			producer.shutdownNow();
+		}
 	}
 
 	@Test
@@ -211,8 +265,9 @@ class BlockWriteSafetyTest {
 
 	@Test
 	void hoppersAreNeverParallel() {
+		BlockEntitySafety.registerSafe("minecraft:hopper");
 		assertFalse(BlockEntitySafety.isSafe("minecraft:hopper"),
-				"a hopper reads the block above it; parallel ticking it duplicates items");
+				"the built-in unsafe verdict must override a safe registration");
 	}
 
 	@Test
@@ -223,10 +278,11 @@ class BlockWriteSafetyTest {
 	}
 
 	@Test
-	void plainVanillaBlockEntitiesAreParallel() {
-		assertTrue(BlockEntitySafety.isSafe("minecraft:furnace"));
-		assertTrue(BlockEntitySafety.isSafe("minecraft:sign"));
-		assertTrue(BlockEntitySafety.isSafe("minecraft:chest"));
+	void unsupportedVanillaBlockEntitiesFailClosed() {
+		for (String type : List.of("minecraft:spawner", "minecraft:campfire", "minecraft:furnace",
+				"minecraft:sign", "minecraft:chest", "minecraft:future_ticker")) {
+			assertFalse(BlockEntitySafety.isSafe(type), type + " needs an audited explicit safe registration");
+		}
 	}
 
 	@Test
@@ -241,17 +297,27 @@ class BlockWriteSafetyTest {
 		BlockEntitySafety.registerSafe("testmod:fast_furnace");
 		assertTrue(BlockEntitySafety.isSafe("testmod:fast_furnace"));
 
-		BlockEntitySafety.registerUnsafe("minecraft:furnace");
-		assertFalse(BlockEntitySafety.isSafe("minecraft:furnace"),
-				"an explicit unsafe registration must override the default");
+		BlockEntitySafety.registerUnsafe("testmod:fast_furnace");
+		BlockEntitySafety.registerSafe("testmod:fast_furnace");
+		assertFalse(BlockEntitySafety.isSafe("testmod:fast_furnace"),
+				"an explicit unsafe registration must override every safe registration");
+	}
+
+	@Test
+	void vanillaTypesAlsoRequireExplicitOptIn() {
+		assertFalse(BlockEntitySafety.isSafe("minecraft:sign"));
+		BlockEntitySafety.registerSafe("minecraft:sign");
+		assertTrue(BlockEntitySafety.isSafe("minecraft:sign"));
 	}
 
 	@Test
 	void partitionKeepsBothHalvesInOrder() {
+		BlockEntitySafety.registerSafe("testmod:safe_first");
+		BlockEntitySafety.registerSafe("testmod:safe_second");
 		List<String> types = List.of(
-				"minecraft:furnace",   // safe
+				"testmod:safe_first",  // safe
 				"minecraft:hopper",    // unsafe
-				"minecraft:sign",      // safe
+				"testmod:safe_second", // safe
 				"minecraft:piston"     // unsafe
 		);
 
@@ -269,7 +335,8 @@ class BlockWriteSafetyTest {
 
 	@Test
 	void singleSafeTickerIsNotWorthParallelising() {
-		assertFalse(BlockEntitySafety.partition(List.of("minecraft:furnace")).worthParallelising(),
+		BlockEntitySafety.registerSafe("testmod:only_safe_ticker");
+		assertFalse(BlockEntitySafety.partition(List.of("testmod:only_safe_ticker")).worthParallelising(),
 				"one ticker has nothing to overlap with");
 	}
 

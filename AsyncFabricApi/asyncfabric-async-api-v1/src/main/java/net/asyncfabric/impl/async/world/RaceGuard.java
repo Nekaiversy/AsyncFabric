@@ -32,8 +32,8 @@ import org.slf4j.LoggerFactory;
  * <p>Two failure modes are handled differently:
  *
  * <ul>
- *   <li><b>A single tick failed.</b> The tick is retried on the game thread. Vanilla re-runs a
- *   failed level tick this way anyway, so the world ends up as if parallelism never happened.</li>
+	 *   <li><b>A tick failed before workers advanced anything.</b> The caller retries it on the game
+	 *   thread. If progress is unknown, the caller skips replay to avoid ticking state twice.</li>
  *   <li><b>Violations keep happening.</b> Parallel entity ticking is switched off for the rest of
  *   the session. Continuing to retry every tick would turn a correctness problem into a permanent
  *   performance problem.</li>
@@ -47,6 +47,7 @@ public final class RaceGuard {
 
 	private final AtomicLong parallelTicks = new AtomicLong();
 	private final AtomicLong sequentialFallbacks = new AtomicLong();
+	private final AtomicLong partialTicks = new AtomicLong();
 	private final AtomicLong lastFailureTick = new AtomicLong(-1);
 
 	private volatile boolean parallelEnabled = true;
@@ -75,13 +76,36 @@ public final class RaceGuard {
 	 * @param cause what went wrong
 	 */
 	public void recordFallback(long tick, Throwable cause) {
-		sequentialFallbacks.incrementAndGet();
+		recordFailure(tick, cause, true);
+	}
+
+	/**
+	 * Records a parallel tick whose work may have advanced and could not safely be replayed.
+	 *
+	 * @param tick the server tick number
+	 * @param cause what went wrong
+	 */
+	public void recordPartial(long tick, Throwable cause) {
+		recordFailure(tick, cause, false);
+	}
+
+	private void recordFailure(long tick, Throwable cause, boolean sequentialFallback) {
+		if (sequentialFallback) {
+			sequentialFallbacks.incrementAndGet();
+		} else {
+			partialTicks.incrementAndGet();
+		}
+
 		lastFailureTick.set(tick);
 
 		int failures = ++consecutiveFailures;
 
-		LOGGER.error("Parallel world tick {} failed, falling back to a sequential tick for this level. "
-				+ "This keeps the world consistent but loses the speedup for this tick.", tick, cause);
+		if (sequentialFallback) {
+			LOGGER.error("Parallel world tick {} failed before advancing work; falling back to a sequential tick.", tick, cause);
+		} else {
+			LOGGER.error("Parallel world tick {} failed after work may have advanced; skipping sequential replay "
+					+ "because progress is unknown.", tick, cause);
+		}
 
 		if (failures >= FAILURE_LIMIT && parallelEnabled) {
 			parallelEnabled = false;
@@ -104,7 +128,7 @@ public final class RaceGuard {
 	 */
 	public void recordOwnershipViolation(int region, int owner, int intruder) {
 		LOGGER.error("Region {} owned by thread {} was touched by thread {}. "
-				+ "This is a race in a mod's entity tick; the tick will be retried sequentially.",
+				+ "This is a race in a mod's entity tick; the parallel result cannot be trusted.",
 				region, owner, intruder);
 		recordFallback(lastFailureTick.get() < 0 ? 0 : lastFailureTick.get(),
 				new IllegalStateException("region " + region + " touched by non-owner thread " + intruder));
@@ -120,6 +144,11 @@ public final class RaceGuard {
 		return sequentialFallbacks.get();
 	}
 
+	/** @return ticks that advanced partially and could not safely be replayed */
+	public long partialTicks() {
+		return partialTicks.get();
+	}
+
 	/** @return why parallel ticking was disabled, or {@code null} */
 	public String disableReason() {
 		return disableReason;
@@ -129,6 +158,7 @@ public final class RaceGuard {
 	public void reset() {
 		parallelTicks.set(0);
 		sequentialFallbacks.set(0);
+		partialTicks.set(0);
 		lastFailureTick.set(-1);
 		consecutiveFailures = 0;
 		parallelEnabled = true;

@@ -29,7 +29,7 @@ jobs:
       # The API resolves the loader from mavenLocal(), so the loader goes first.
       - name: Build loader
         working-directory: AsyncFabricLoader
-        run: ./gradlew build publishToMavenLocal -x javadoc --stacktrace
+        run: ./gradlew build publishToMavenLocal -x javadoc --stacktrace --no-daemon --max-workers=2 --no-parallel
 
       - name: Align the API's loader version with what was published
         # GITHUB_ACTIONS cannot be overridden from `env:` — the runner injects it — so the loader

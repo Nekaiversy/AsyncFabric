@@ -25,6 +25,17 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinTask;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -35,9 +46,11 @@ import org.mockito.Mockito;
 
 import net.asyncfabric.api.EnvType;
 import net.asyncfabric.loader.impl.AsyncFabricLoaderImpl;
+import net.asyncfabric.loader.impl.FormattedException;
 import net.asyncfabric.loader.impl.game.GameProvider;
 import net.asyncfabric.loader.impl.launch.AsyncFabricLauncher;
 import net.asyncfabric.loader.impl.launch.AsyncFabricLauncherBase;
+import net.asyncfabric.loader.impl.util.AsyncExecutor;
 import net.asyncfabric.loader.impl.util.LoaderUtil;
 
 public class GetNonAsyncFabricModsTest {
@@ -78,7 +91,7 @@ public class GetNonAsyncFabricModsTest {
 	 * Test that the discoverer can find non-asyncfabric mods
 	 */
 	@Test
-	public void testGetNonAsyncFabricMods() throws ModResolutionException {
+	public void testGetNonAsyncFabricMods() throws Exception {
 		List<ModCandidateImpl> acceptedMods = discoverer.discoverMods(loader, new HashMap<String, Set<ModCandidateImpl>>());
 
 		boolean foundDummyAsyncFabricMod = false;
@@ -119,6 +132,215 @@ public class GetNonAsyncFabricModsTest {
 		WrongModLoaderInfo forge = find(wrong, "dummyForgeMod.jar");
 		Assertions.assertEquals(WrongModLoaderInfo.Kind.OTHER_LOADER, forge.getKind());
 		Assertions.assertEquals("Forge", forge.getLoaderName());
+
+		testCandidateFindersRunConcurrentlyAndKeepRegistrationOrderForDuplicates();
+		testCandidateFinderFailuresAreAggregatedInRegistrationOrder();
+		testHangingCandidateFinderRespectsTheDiscoveryTimeout();
+		testInterruptedCandidateDiscoveryRestoresTheInterruptFlag();
+		testGameProviderFailureClosesTheDiscoveryPool();
+	}
+
+	private void testGameProviderFailureClosesTheDiscoveryPool() throws Exception {
+		ModDiscoverer failingDiscoverer = newDiscoverer();
+		AtomicReference<ForkJoinPool> discoveryPool = new AtomicReference<>();
+		failingDiscoverer.addCandidateFinder(out -> discoveryPool.set(ForkJoinTask.getPool()));
+		GameProvider provider = loader.getGameProvider();
+		IllegalStateException expected = new IllegalStateException("invalid builtin metadata");
+		when(provider.getBuiltinMods()).thenThrow(expected);
+
+		try {
+			IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class,
+					() -> failingDiscoverer.discoverMods(loader, new HashMap<String, Set<ModCandidateImpl>>()));
+			Assertions.assertSame(expected, failure, "cleanup must preserve the discovery failure");
+			ForkJoinPool pool = discoveryPool.get();
+			Assertions.assertNotNull(pool, "the candidate finder must have run on the discovery pool");
+			Assertions.assertTrue(pool.isShutdown(), "main-thread failure must also shut down the discovery pool");
+			Assertions.assertTrue(pool.awaitTermination(2, TimeUnit.SECONDS), "failed discovery must release idle workers");
+		} finally {
+			Mockito.doReturn(Collections.emptyList()).when(provider).getBuiltinMods();
+			ForkJoinPool pool = discoveryPool.get();
+
+			if (pool != null) {
+				pool.shutdownNow();
+				pool.awaitTermination(2, TimeUnit.SECONDS);
+			}
+		}
+	}
+
+	private void testCandidateFindersRunConcurrentlyAndKeepRegistrationOrderForDuplicates() throws ModResolutionException {
+		String previousThreadCount = System.getProperty(AsyncExecutor.THREADS_PROPERTY);
+		System.setProperty(AsyncExecutor.THREADS_PROPERTY, "2");
+
+		try {
+			ModDiscoverer parallelDiscoverer = newDiscoverer();
+			CyclicBarrier bothFindersStarted = new CyclicBarrier(2);
+			Path duplicate = LoaderUtil.normalizePath(fixture("dummyFabricMod.jar"));
+
+			parallelDiscoverer.addCandidateFinder(out -> {
+				awaitBothFinders(bothFindersStarted);
+				out.accept(duplicate, false);
+			});
+			parallelDiscoverer.addCandidateFinder(out -> {
+				awaitBothFinders(bothFindersStarted);
+				out.accept(duplicate, true);
+			});
+
+			List<ModCandidateImpl> candidates = parallelDiscoverer.discoverMods(loader, new HashMap<String, Set<ModCandidateImpl>>());
+			List<ModCandidateImpl> matching = candidates.stream()
+					.filter(candidate -> candidate.getId().equals("dummy"))
+					.collect(java.util.stream.Collectors.toList());
+
+			Assertions.assertEquals(1, matching.size(), "the same path must only be scanned once");
+			Assertions.assertFalse(matching.get(0).getRequiresRemap(), "the first registered finder must win even if completion order varies");
+		} finally {
+			restoreThreadCount(previousThreadCount);
+		}
+	}
+
+	private void testCandidateFinderFailuresAreAggregatedInRegistrationOrder() {
+		String previousThreadCount = System.getProperty(AsyncExecutor.THREADS_PROPERTY);
+		System.setProperty(AsyncExecutor.THREADS_PROPERTY, "2");
+
+		try {
+			ModDiscoverer parallelDiscoverer = newDiscoverer();
+			CyclicBarrier bothFindersStarted = new CyclicBarrier(2);
+
+			parallelDiscoverer.addCandidateFinder(out -> {
+				awaitBothFinders(bothFindersStarted);
+
+				try {
+					Thread.sleep(50);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					throw new AssertionError(e);
+				}
+
+				throw new IllegalStateException("first finder");
+			});
+			parallelDiscoverer.addCandidateFinder(out -> {
+				awaitBothFinders(bothFindersStarted);
+				throw new IllegalArgumentException("second finder");
+			});
+
+			ModResolutionException exception = Assertions.assertThrows(ModResolutionException.class,
+					() -> parallelDiscoverer.discoverMods(loader, new HashMap<String, Set<ModCandidateImpl>>()));
+
+			Assertions.assertTrue(exception.getCause().toString().contains("first finder"));
+			Assertions.assertEquals(1, exception.getSuppressed().length);
+			Assertions.assertTrue(exception.getSuppressed()[0].toString().contains("second finder"));
+		} finally {
+			restoreThreadCount(previousThreadCount);
+		}
+	}
+
+	private void testHangingCandidateFinderRespectsTheDiscoveryTimeout() throws Exception {
+		String previousTimeout = System.getProperty("fabric.debug.discoveryTimeout");
+		System.setProperty("fabric.debug.discoveryTimeout", "1");
+		CountDownLatch finderStarted = new CountDownLatch(1);
+		CountDownLatch releaseFinder = new CountDownLatch(1);
+		ModDiscoverer parallelDiscoverer = newDiscoverer();
+		parallelDiscoverer.addCandidateFinder(out -> {
+			finderStarted.countDown();
+			boolean released = false;
+
+			while (!released) {
+				try {
+					releaseFinder.await();
+					released = true;
+				} catch (InterruptedException ignored) {
+					// Deliberately emulate a finder that cannot stop immediately on cancellation.
+				}
+			}
+		});
+		ExecutorService caller = Executors.newSingleThreadExecutor();
+
+		try {
+			Future<List<ModCandidateImpl>> result = caller.submit(() ->
+					parallelDiscoverer.discoverMods(loader, new HashMap<String, Set<ModCandidateImpl>>()));
+			Assertions.assertTrue(finderStarted.await(2, TimeUnit.SECONDS), "the finder must start on a worker");
+			ExecutionException failure = Assertions.assertThrows(ExecutionException.class,
+					() -> result.get(4, TimeUnit.SECONDS));
+			Assertions.assertInstanceOf(FormattedException.class, failure.getCause());
+			Assertions.assertEquals("Mod discovery took too long!", ((FormattedException) failure.getCause()).getMainText());
+		} finally {
+			releaseFinder.countDown();
+			caller.shutdownNow();
+			caller.awaitTermination(2, TimeUnit.SECONDS);
+
+			if (previousTimeout == null) {
+				System.clearProperty("fabric.debug.discoveryTimeout");
+			} else {
+				System.setProperty("fabric.debug.discoveryTimeout", previousTimeout);
+			}
+		}
+
+		Assertions.assertEquals(0, finderStarted.getCount(), "the timed-out finder must have started");
+	}
+
+	private void testInterruptedCandidateDiscoveryRestoresTheInterruptFlag() throws Exception {
+		CountDownLatch finderStarted = new CountDownLatch(1);
+		CountDownLatch releaseFinder = new CountDownLatch(1);
+		CountDownLatch finderInterrupted = new CountDownLatch(1);
+		AtomicReference<Throwable> failure = new AtomicReference<>();
+		AtomicBoolean interruptRestored = new AtomicBoolean();
+		ModDiscoverer parallelDiscoverer = newDiscoverer();
+		parallelDiscoverer.addCandidateFinder(out -> {
+			finderStarted.countDown();
+
+			try {
+				releaseFinder.await();
+			} catch (InterruptedException e) {
+				finderInterrupted.countDown();
+				Thread.currentThread().interrupt();
+			}
+		});
+		Thread caller = new Thread(() -> {
+			try {
+				parallelDiscoverer.discoverMods(loader, new HashMap<String, Set<ModCandidateImpl>>());
+			} catch (Throwable t) {
+				failure.set(t);
+				interruptRestored.set(Thread.currentThread().isInterrupted());
+			}
+		}, "AsyncFabric-Discovery-Interrupt-Test");
+		caller.setDaemon(true);
+
+		try {
+			caller.start();
+			Assertions.assertTrue(finderStarted.await(2, TimeUnit.SECONDS), "the finder must start before interruption");
+			caller.interrupt();
+			caller.join(5000);
+			Assertions.assertFalse(caller.isAlive(), "interruption must stop the discovery wait");
+			Assertions.assertInstanceOf(FormattedException.class, failure.get());
+			Assertions.assertInstanceOf(InterruptedException.class, failure.get().getCause());
+			Assertions.assertTrue(interruptRestored.get(), "the caller interrupt flag must be restored");
+			Assertions.assertTrue(finderInterrupted.await(2, TimeUnit.SECONDS), "discovery workers must be cancelled");
+		} finally {
+			releaseFinder.countDown();
+			caller.interrupt();
+			caller.join(5000);
+		}
+	}
+
+	private ModDiscoverer newDiscoverer() {
+		ModDiscoverer ret = new ModDiscoverer(mock(), mock());
+		ret.setUserModsDirectory(Paths.get("src/test/resources/testing/discovery"));
+		return ret;
+	}
+
+	private static void awaitBothFinders(CyclicBarrier barrier) {
+		try {
+			barrier.await(5, TimeUnit.SECONDS);
+		} catch (Exception e) {
+			throw new AssertionError("candidate finders did not overlap", e);
+		}
+	}
+
+	private static void restoreThreadCount(String previousThreadCount) {
+		if (previousThreadCount == null) {
+			System.clearProperty(AsyncExecutor.THREADS_PROPERTY);
+		} else {
+			System.setProperty(AsyncExecutor.THREADS_PROPERTY, previousThreadCount);
+		}
 	}
 
 	private static WrongModLoaderInfo find(List<WrongModLoaderInfo> infos, String fileName) {

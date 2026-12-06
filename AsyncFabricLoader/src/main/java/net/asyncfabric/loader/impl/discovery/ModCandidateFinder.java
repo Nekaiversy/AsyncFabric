@@ -22,6 +22,13 @@ import java.util.List;
 
 @FunctionalInterface
 interface ModCandidateFinder {
+	/**
+	 * Enumerates candidate paths on one discovery worker.
+	 *
+	 * <p>The finder must report candidates synchronously before returning and must not invoke
+	 * {@code out} concurrently. Discovery snapshots each finder's batches on its worker, then
+	 * merges the results in registration order.
+	 */
 	void findCandidates(ModCandidateConsumer out);
 
 	interface ModCandidateConsumer {

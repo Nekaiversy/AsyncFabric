@@ -526,19 +526,12 @@ public final class AsyncFabricLoaderImpl extends net.asyncfabric.loader.AsyncFab
 	 * bootstrapping a loader instance.
 	 */
 	static <T> void invokeEntrypointsParallel(String key, List<? extends EntrypointContainer<T>> entrypoints, Consumer<? super T> invoker) {
-		// instantiate on the calling thread: entrypoint construction is not the work being
-		// parallelised, and keeping it here preserves the original error attribution
-		List<T> instances = new ArrayList<>(entrypoints.size());
+		ForkJoinPool pool = AsyncExecutor.sharedPool();
+		List<CompletableFuture<Void>> tasks = new ArrayList<>(entrypoints.size());
 
 		for (EntrypointContainer<T> container : entrypoints) {
-			instances.add(container.getEntrypoint());
-		}
-
-		ForkJoinPool pool = AsyncExecutor.sharedPool();
-		List<CompletableFuture<Void>> tasks = new ArrayList<>(instances.size());
-
-		for (T instance : instances) {
-			tasks.add(CompletableFuture.runAsync(() -> invoker.accept(instance), pool));
+			// Construction is mod code too; keep it in the same worker task as invocation.
+			tasks.add(CompletableFuture.runAsync(() -> invoker.accept(container.getEntrypoint()), pool));
 		}
 
 		// wait in submission order so the reported failure order stays stable

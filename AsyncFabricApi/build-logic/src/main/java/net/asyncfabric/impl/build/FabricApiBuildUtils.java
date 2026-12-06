@@ -22,9 +22,8 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.List;
@@ -142,7 +141,6 @@ public final class FabricApiBuildUtils {
 		// a project directly at the Gradle root relativizes to "" on some platforms
 		return path.isEmpty() ? "." : path;
 	}
-
 
 	public static String version(Project project, String alias) {
 		return libs(project).findVersion(alias)

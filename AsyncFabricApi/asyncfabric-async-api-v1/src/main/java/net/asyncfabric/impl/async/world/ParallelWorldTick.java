@@ -26,6 +26,8 @@ import org.slf4j.LoggerFactory;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 
+import net.asyncfabric.impl.async.AsyncSchedulerImpl;
+
 /**
  * Entry point the level mixin calls to decide whether it may tick entities in parallel.
  *
@@ -35,16 +37,21 @@ import net.minecraft.world.entity.Entity;
  */
 public final class ParallelWorldTick {
 	private static final Logger LOGGER = LoggerFactory.getLogger("AsyncFabric/World");
-	/** System property to force the vanilla single-threaded path. */
-	public static final String DISABLE_PROPERTY = "asyncfabric.world.parallel";
+	/** System property to opt into experimental parallel world ticking. */
+	public static final String PARALLEL_PROPERTY = "asyncfabric.world.parallel";
 
 	private static final RaceGuard GUARD = new RaceGuard();
 	private static final ParallelLevelTick TICKER = new ParallelLevelTick(GUARD);
 	private static final ParallelChunkTick CHUNK_TICKER = new ParallelChunkTick(GUARD);
-	private static volatile boolean disabledByProperty;
+	private static final boolean PARALLEL_ENABLED_BY_PROPERTY;
 
 	static {
-		disabledByProperty = !Boolean.parseBoolean(System.getProperty(DISABLE_PROPERTY, "true"));
+		PARALLEL_ENABLED_BY_PROPERTY = Boolean.parseBoolean(System.getProperty(PARALLEL_PROPERTY, "false"));
+
+		if (PARALLEL_ENABLED_BY_PROPERTY) {
+			LOGGER.warn("Experimental parallel world ticking is enabled with -D{}=true; "
+					+ "world callbacks may still access state outside their region", PARALLEL_PROPERTY);
+		}
 	}
 
 	private ParallelWorldTick() {
@@ -52,7 +59,7 @@ public final class ParallelWorldTick {
 
 	/** @return {@code true} if world ticking may be parallelised this run */
 	public static boolean isEnabled() {
-		return !disabledByProperty && GUARD.isParallelEnabled();
+		return PARALLEL_ENABLED_BY_PROPERTY && GUARD.isParallelEnabled() && !AsyncSchedulerImpl.isWorkerThread();
 	}
 
 	/**
@@ -158,7 +165,11 @@ public final class ParallelWorldTick {
 				base = net.minecraft.util.RandomSource.create();
 			}
 
-			source = base.fork();
+			// fork() advances the source's seed; workers must not fork the shared source together.
+			synchronized (base) {
+				source = base.fork();
+			}
+
 			perThread.set(source);
 		}
 
@@ -177,12 +188,7 @@ public final class ParallelWorldTick {
 		BlockWriteQueue queue = activeWrites;
 
 		if (queue == null) {
-			// no parallel tick in flight: this should not happen, so run it rather than drop it
-			LOGGER.warn("Block write from a worker outside a parallel tick; applying it directly");
-
-			write.run();
-
-			return true;
+			throw new IllegalStateException("Block write from a worker outside an active parallel tick");
 		}
 
 		return queue.submit(packedPos, write);
@@ -198,31 +204,22 @@ public final class ParallelWorldTick {
 	 */
 	public static TickOutcome tickEntities(ServerLevel level, List<Entity> entities, java.util.function.Consumer<Entity> vanillaTick,
 			java.util.function.Consumer<Throwable> failures) {
-		DeferredActions deferred = new DeferredActions();
-		AtomicBoolean sawRemoval = new AtomicBoolean();
-
 		try {
-			TickOutcome outcome = TICKER.tickEntities(level, entities, vanillaTick, deferred, throwable -> {
-				// a removal during a parallel tick means the entity set changed under the
-				// iteration; entity lists are snapshots here, so it is safe, but a spawn would
-				// have thrown already
-				sawRemoval.set(true);
-				failures.accept(throwable);
-			});
+			TickOutcome outcome = TICKER.tickEntities(level, entities, vanillaTick, failures);
 
 			if (DEBUG) {
-				LOGGER.info("Parallel world tick {} for {}: {} entities, {} deferred effects -> {}",
-						level.getGameTime(), level.dimension(), entities.size(), deferred.size(), outcome);
+				LOGGER.info("Parallel world tick {} for {}: {} entities -> {}",
+						level.getGameTime(), level.dimension(), entities.size(), outcome);
 			}
 
 			return outcome;
 		} catch (Throwable t) {
-			// anything that escapes means the tick is not trustworthy; report and fall back
-			LOGGER.error("Parallel entity tick for {} threw; falling back to a sequential tick", level, t);
-			GUARD.recordFallback(level.getGameTime(), t);
+			// An exception can escape after a worker advanced an entity. Never replay the complete
+			// entity snapshot unless the batch explicitly proved that no work was submitted.
+			LOGGER.error("Parallel entity tick for {} failed with unknown progress; skipping sequential replay", level, t);
+			GUARD.recordPartial(level.getGameTime(), t);
 
-			// nothing was claimed or ticked before the throw, so vanilla may run
-			return TickOutcome.SKIPPED;
+			return TickOutcome.PARTIAL;
 		}
 	}
 
@@ -285,7 +282,7 @@ public final class ParallelWorldTick {
 					index -> ticker.accept(chunks.get(index)), writes,
 					throwable -> LOGGER.error("Chunk tick failed in {}", level, throwable));
 
-			if (outcome != TickOutcome.COMPLETED) {
+			if (outcome.shouldRunSequentialFallback()) {
 				// nothing ran, or the run was abandoned before the barrier: replay vanilla's loop so
 				// every chunk is ticked exactly once
 				for (net.minecraft.world.level.chunk.LevelChunk chunk : chunks) {
@@ -298,12 +295,8 @@ public final class ParallelWorldTick {
 						level.getGameTime(), level.dimension(), chunks.size(), writes.size(), outcome);
 			}
 		} catch (Throwable t) {
-			LOGGER.error("Parallel chunk tick for {} threw; falling back to vanilla", level, t);
-			GUARD.recordFallback(level.getGameTime(), t);
-
-			for (net.minecraft.world.level.chunk.LevelChunk chunk : chunks) {
-				ticker.accept(chunk);
-			}
+			LOGGER.error("Parallel chunk tick for {} failed with unknown progress; skipping sequential replay", level, t);
+			GUARD.recordPartial(level.getGameTime(), t);
 		} finally {
 			setActiveWriteQueue(null);
 			endRandomScope(level);
@@ -344,88 +337,58 @@ public final class ParallelWorldTick {
 	}
 
 	/**
-	 * Ticks block entities in parallel where {@link BlockEntitySafety} allows it.
+	 * Ticks one contiguous, eligible block-entity run collected by vanilla's own tick loop.
 	 *
-	 * <p>The unsafe ones run on the game thread first, in vanilla order; only then do the safe ones
-	 * go out to workers. Splitting this way means a hopper always observes the world as vanilla
-	 * would, while a furnace next to it does not make it wait.
+	 * <p>The caller keeps vanilla's removal, freeze and chunk-eligibility checks and uses
+	 * {@link OrderedTickBatch} to place a barrier before every unsafe ticker.
 	 *
 	 * @param level the level being ticked
-	 * @param tickers every ticking block entity, in vanilla order
+	 * @param tickers a contiguous run of eligible tickers, in vanilla order
 	 * @param tick runs one of them
+	 * @return progress; only {@link TickOutcome#SKIPPED} permits sequential replay of this run
 	 */
-	public static void tickBlockEntities(ServerLevel level,
+	public static TickOutcome tickBlockEntities(ServerLevel level,
 			List<net.minecraft.world.level.block.entity.TickingBlockEntity> tickers,
 			java.util.function.Consumer<net.minecraft.world.level.block.entity.TickingBlockEntity> tick) {
-		if (!isEnabled() || tickers.size() < 2) return;
-
-		List<String> types = new ArrayList<>(tickers.size());
+		if (!isEnabled() || tickers.size() < 2) return TickOutcome.SKIPPED;
 
 		for (net.minecraft.world.level.block.entity.TickingBlockEntity ticker : tickers) {
-			types.add(ticker.getType());
+			if (!BlockEntitySafety.isSafe(ticker.getType())) return TickOutcome.SKIPPED;
 		}
 
-		BlockEntitySafety.Partition partition = BlockEntitySafety.partition(types);
 		java.util.function.Consumer<Throwable> failures =
 				throwable -> LOGGER.error("Block entity tick failed in {}", level, throwable);
-
-		if (!partition.worthParallelising()) {
-			for (net.minecraft.world.level.block.entity.TickingBlockEntity ticker : tickers) {
-				if (!ticker.isRemoved()) tick.accept(ticker);
-			}
-
-			return;
-		}
-
-		// unsafe ones first, on the game thread, before any worker looks at the world
-		for (int index : partition.sequential()) {
-			net.minecraft.world.level.block.entity.TickingBlockEntity ticker = tickers.get(index);
-
-			if (!ticker.isRemoved()) tick.accept(ticker);
-		}
-
-		int[] safe = partition.parallel();
-		int[] chunkXs = new int[safe.length];
-		int[] chunkZs = new int[safe.length];
-
-		for (int i = 0; i < safe.length; i++) {
-			net.minecraft.core.BlockPos pos = tickers.get(safe[i]).getPos();
-			chunkXs[i] = pos.getX() >> 4;
-			chunkZs[i] = pos.getZ() >> 4;
-		}
-
-		int size = RegionGrid.defaultRegionSize();
-		TickPlan plan = TickPlan.build(chunkXs, chunkZs, List.of(), size);
-		RegionGrid grid = gridFor(chunkXs, chunkZs, size);
-		BlockWriteQueue writes = new BlockWriteQueue();
 		BlockWriteQueue previous = activeWriteQueue();
-		setActiveWriteQueue(writes);
+		BlockWriteQueue writes = new BlockWriteQueue();
 		beginRandomScope(level);
+		setActiveWriteQueue(writes);
 
 		try {
-			TickOutcome outcome = CHUNK_TICKER.tickBlockEntities(plan, grid, chunkXs, chunkZs,
-					identity(safe.length), i -> {
-						net.minecraft.world.level.block.entity.TickingBlockEntity ticker = tickers.get(safe[i]);
+			int length = tickers.size();
+			int[] chunkXs = new int[length];
+			int[] chunkZs = new int[length];
+
+			for (int i = 0; i < length; i++) {
+				net.minecraft.core.BlockPos pos = tickers.get(i).getPos();
+				chunkXs[i] = pos.getX() >> 4;
+				chunkZs[i] = pos.getZ() >> 4;
+			}
+
+			int size = RegionGrid.defaultRegionSize();
+			TickPlan plan = TickPlan.build(chunkXs, chunkZs, List.of(), size);
+			RegionGrid grid = gridFor(chunkXs, chunkZs, size);
+
+			return CHUNK_TICKER.tickBlockEntities(plan, grid, chunkXs, chunkZs,
+					identity(length), i -> {
+						net.minecraft.world.level.block.entity.TickingBlockEntity ticker = tickers.get(i);
 
 						if (!ticker.isRemoved()) tick.accept(ticker);
 					}, writes, failures);
-
-			if (outcome != TickOutcome.COMPLETED) {
-				for (int index : safe) {
-					net.minecraft.world.level.block.entity.TickingBlockEntity ticker = tickers.get(index);
-
-					if (!ticker.isRemoved()) tick.accept(ticker);
-				}
-			}
 		} catch (Throwable t) {
-			LOGGER.error("Parallel block entity tick for {} threw; falling back", level, t);
-			GUARD.recordFallback(level.getGameTime(), t);
+			LOGGER.error("Parallel block entity tick for {} failed with unknown progress; skipping sequential replay", level, t);
+			GUARD.recordPartial(level.getGameTime(), t);
 
-			for (int index : safe) {
-				net.minecraft.world.level.block.entity.TickingBlockEntity ticker = tickers.get(index);
-
-				if (!ticker.isRemoved()) tick.accept(ticker);
-			}
+			return TickOutcome.PARTIAL;
 		} finally {
 			setActiveWriteQueue(previous);
 			endRandomScope(level);

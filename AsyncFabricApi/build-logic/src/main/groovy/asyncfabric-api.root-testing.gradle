@@ -1,4 +1,5 @@
 import net.asyncfabric.impl.build.FabricApiBuildUtils
+import net.asyncfabric.impl.build.NestedJarMetadata
 
 plugins {
 	id "asyncfabric-api.testing"
@@ -95,3 +96,4 @@ runClientGametest {
 }
 
 loom.nestJars(tasks.named("testmodJar"), nestedTestModJars)
+NestedJarMetadata.configure(project, tasks.named("testmodJar"), "validateNestedTestmodJarMetadata")

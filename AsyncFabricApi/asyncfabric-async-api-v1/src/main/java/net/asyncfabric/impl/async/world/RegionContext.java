@@ -79,6 +79,8 @@ public final class RegionContext {
 	 * @return {@code true} if the calling thread owns that chunk and may write immediately
 	 */
 	public boolean owns(int chunkX, int chunkZ) {
+		if (!grid.contains(chunkX, chunkZ)) return false;
+
 		int region = grid.regionOf(chunkX, chunkZ);
 
 		if (region != plan.units().get(unitIndex).region()) {

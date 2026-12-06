@@ -31,6 +31,10 @@ import net.asyncfabric.impl.async.ParallelAsyncEvent;
  * like {@link net.asyncfabric.api.event.EventFactory#createArrayBacked}. The difference
  * is that the combiner builds a chain of {@code CompletableFuture} stages instead of
  * looping synchronously.
+ *
+ * <p>The factory does not move listener bodies to another thread by itself. The combiner
+ * must schedule them through {@link AsyncScheduler} when they should run off the emitting
+ * thread; merely returning a completed future after inline work does not offload that work.
  */
 public final class AsyncEventFactory {
 	private AsyncEventFactory() {
@@ -69,8 +73,7 @@ public final class AsyncEventFactory {
 	}
 
 	/**
-	 * Creates an event whose listeners run <em>all at once</em> on the
-	 * {@linkplain AsyncScheduler scheduler}.
+	 * Creates an event whose combiner starts listeners concurrently and combines their futures.
 	 *
 	 * <p>The combiner receives the ordered listeners and must return a listener that
 	 * starts every listener, then reduces their futures into one. Listeners do not see
@@ -83,8 +86,8 @@ public final class AsyncEventFactory {
 	 *         List<CompletableFuture<Void>> futures = new ArrayList<>(listeners.length);
 	 *
 	 *         for (StartTick listener : listeners) {
-	 *             futures.add(AsyncScheduler.supplyUnchecked(() -> listener.onStartTick(server)))
-	 *                 .stream().flatMap(...); // see AsyncScheduler.joinAll
+	 *             futures.add(AsyncScheduler.supplyAsync(() -> listener.onStartTick(server))
+	 *                 .thenCompose(future -> future));
 	 *         }
 	 *
 	 *         return AsyncScheduler.joinAll(futures);

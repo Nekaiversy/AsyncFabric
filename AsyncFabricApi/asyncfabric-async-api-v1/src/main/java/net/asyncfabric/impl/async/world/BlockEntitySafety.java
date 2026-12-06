@@ -23,20 +23,20 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Decides which block entities may tick off the game thread.
  *
- * <p>Most block entities only touch their own block: a furnace smelts, a sign does nothing, a
- * spawner counts down. Those are safe to run in parallel. A few read or write neighbouring blocks,
- * and vanilla's ordering assumption is that they run one at a time — a hopper pulling from the
- * chest above it, a comparator reading its input, a piston moving a block.
+ * <p>A type's namespace does not establish ownership of everything its ticker accesses. Vanilla
+ * spawners add entities and campfires emit items and game events; those operations reach beyond
+ * the block-write guard. Every type therefore stays sequential until explicitly registered after
+ * its ticker's access to shared state has been audited.
  *
- * <p>The decision is made by type name, because that is what {@code TickingBlockEntity} exposes and
- * because a mod's block entity is simply "unknown" until a modder says otherwise. Unknown is treated
- * as <em>unsafe</em>: a wrong "safe" verdict corrupts a save, a wrong "unsafe" verdict only costs
- * speed.
+ * <p>The decision uses the complete type id exposed by {@code TickingBlockEntity}. Unknown vanilla
+ * and mod types are both unsafe: a wrong "safe" verdict can corrupt a save, while a wrong "unsafe"
+ * verdict only costs speed. The built-in deny-list and explicit unsafe registrations take
+ * precedence over safe registrations.
  */
 public final class BlockEntitySafety {
 	/**
 	 * Types that read or write neighbouring blocks, or whose behaviour depends on being ticked in
-	 * vanilla's order. Matched by simple name, so a mod reusing one of these names is covered too.
+	 * vanilla's order. Matched by the complete type id and never overridden by safe registrations.
 	 */
 	private static final Set<String> UNSAFE_TYPES = Set.of(
 			// containers that pull from neighbours
@@ -70,8 +70,9 @@ public final class BlockEntitySafety {
 	/**
 	 * Declares a block entity type safe to tick off the game thread.
 	 *
-	 * <p>Only correct if the ticker never reads or writes a block outside its own position. Getting
-	 * that wrong is a save-corrupting race, so this is opt-in per mod.
+	 * <p>Only correct if all state accessed by the ticker is owned by its region and independent of
+	 * other concurrent tickers. This includes entity registration and game events, not just block
+	 * reads and writes. Built-in unsafe types and explicit unsafe registrations remain sequential.
 	 *
 	 * @param type the type id, e.g. {@code "mymod:fast_furnace"}
 	 */
@@ -80,7 +81,7 @@ public final class BlockEntitySafety {
 	}
 
 	/**
-	 * Declares a block entity type unsafe, overriding any default verdict.
+	 * Declares a block entity type unsafe, overriding an explicit safe registration.
 	 *
 	 * @param type the type id
 	 */
@@ -105,12 +106,10 @@ public final class BlockEntitySafety {
 	 */
 	public static boolean isSafe(String type) {
 		if (type == null) return false;
+		if (UNSAFE_TYPES.contains(type)) return false;
 		if (UNSAFE_REGISTERED.contains(type)) return false;
-		if (SAFE_TYPES.contains(type)) return true;
 
-		// a vanilla type outside the deny-list only mutates its own block, so it is safe.
-		// a mod type is unknown behaviour: unsafe until the mod says otherwise.
-		return type.startsWith("minecraft:") && !UNSAFE_TYPES.contains(type);
+		return SAFE_TYPES.contains(type);
 	}
 
 	/**

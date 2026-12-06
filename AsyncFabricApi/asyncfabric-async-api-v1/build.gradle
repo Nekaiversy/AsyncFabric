@@ -5,3 +5,20 @@ plugins {
 fabricApiModule {
 	moduleDependencies('asyncfabric-api-base')
 }
+
+def serverTest = tasks.register('serverTest', Test) {
+	description = 'Applies the server mixins and checks native world tick semantics without launching the game.'
+	group = 'verification'
+	testClassesDirs = sourceSets.test.output.classesDirs
+	classpath = sourceSets.test.runtimeClasspath
+	useJUnitPlatform()
+	jvmArgs(tasks.named('test', Test).get().jvmArgs)
+	systemProperty 'fabric.side', 'server'
+	systemProperty 'asyncfabric.world.parallel', 'true'
+	include '**/ServerWorldMixinTest.class'
+	shouldRunAfter tasks.named('test')
+}
+
+tasks.named('check') {
+	dependsOn serverTest
+}

@@ -1,38 +1,51 @@
-# AsyncFabric — рабочие правила
+# AsyncFabric — monorepo rules
 
-Два независимых git-репозитория, каждый форк upstream-проекта Fabric:
+This Git repository contains two independent Gradle projects:
 
-- `AsyncFabricLoader/` — форк [FabricMC/fabric-loader](https://github.com/FabricMC/fabric-loader), ветка `asyncfabric`, upstream-remote `upstream` (master).
-- `AsyncFabricApi/` — форк [FabricMC/fabric-api](https://github.com/FabricMC/fabric-api), ветка `asyncfabric`, upstream-remote `upstream` (ветка `26.3`).
+- `AsyncFabricLoader/`: fork of `FabricMC/fabric-loader`.
+- `AsyncFabricApi/`: fork of `FabricMC/fabric-api`, targeting Minecraft 26.3.
 
-Minecraft: **26.3**. JDK: 21+ для loader, 25 для API (обе есть в системе).
+Both directories share the repository history. They are not nested Git checkouts.
+Do not rebase this repository onto either upstream. Follow `FORK.md` when importing upstream changes.
 
-## Сборка
+## Build and verification
 
-Loader нужно публиковать локально первым — API берёт его из `mavenLocal()`:
+Use JDK 25. The API resolves the loader through `mavenLocal()`, so build and publish the loader first.
+On Windows run from the repository root:
 
-```bash
-cd AsyncFabricLoader && ./gradlew build publishToMavenLocal -x javadoc
-cd ../AsyncFabricApi && ./gradlew build -x javadoc
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File _tools/verify.ps1
 ```
 
-`-x javadoc` обязателен: javadoc падает на сетевых ссылках Oracle/Maven в окружении без доступа к ним. Это ограничение окружения, не кода.
+Use `-Project Loader` or `-Project Api` for a single project. The wrapper limits resources,
+uses `--no-daemon`, and closes the entire build process tree on completion, failure,
+timeout, or termination. After verification check that no build/test Java processes remain;
+do not terminate processes owned by other applications.
 
-## Правила
+On Linux/macOS:
 
-1. Манифест мода — `asyncfabric.mod.json`. `fabric.mod.json` из исходников не
-   читается: jar только с ним загрузчик отвергает с ошибкой «Wrong ModLoader».
-   Не менять `fabric.*` системные свойства,
-   `fabric-api:module-lifecycle`, `Fabric-Loom-*` атрибуты — это контракты с
-   внешним тулингом, а не брендинг.
-2. Не переименовывать чужие namespace'ы: `net.fabricmc.{loom,mappingio,tinyremapper,classtweaker}`,
-   `net.fabricmc:sponge-mixin`, `mixinextras-fabric`.
-3. Загрузчик объявляет `provides: ["fabricloader"]` — сторонние библиотеки
-   (MixinExtras и др.) продолжают резолвиться. Не удалять.
-4. После sync с upstream прогонять `_tools/rebrand.py`, `_tools/rebrand_api.py`,
-   `_tools/sort_imports.py` (см. `README.md`, раздел Syncing).
-5. Версия загрузчика держит числовую часть upstream (`0.20.1`) и добавляет
-   build-metadata `+async`; semver-сравнение её игнорирует, поэтому диапазоны
-   зависимостей модов остаются валидными.
-6. Async-архитектура ещё не реализована — это следующий этап, не путать
-   с готовой функциональностью.
+```bash
+(cd AsyncFabricLoader && ./gradlew build publishToMavenLocal -x javadoc --no-daemon --max-workers=2)
+(cd AsyncFabricApi && bash ./build-api.sh)
+```
+
+A clean API build must package its classtweaker providers first. Keep the bootstrap
+in `build-api.sh` and the Windows wrapper aligned. `-x javadoc` is required in this
+environment because external documentation links are unavailable. API verification
+includes `:build-logic:check`, nested-JAR validation and headless server mixin tests.
+
+## Contracts
+
+1. Source mod metadata is `asyncfabric.mod.json`. The build-only `fabric.mod.json`
+   shim exists for Loom. Installed mods with only Fabric metadata are rejected.
+2. Preserve external tooling contracts: `fabric.*` system properties,
+   `fabric-api:module-lifecycle`, `Fabric-Loom-*` attributes, installer metadata,
+   and third-party `net.fabricmc.{loom,mappingio,tinyremapper,classtweaker}` namespaces.
+3. Preserve the loader's `provides: ["fabricloader"]` compatibility alias.
+4. Preserve monorepo Git-path versioning and `ASYNC_RELEASE` release suffix behavior.
+5. Async support is partial. Ordinary `Event` listeners stay on the emitting thread
+   unless explicitly opted into `AUTO`. Experimental world ticking is off by default.
+   Cover failures, cancellation, timeout and fallback before adding parallel paths;
+   never replay a tick that has partially advanced. See `ASYNC_AUDIT.md`.
+6. Keep build output, local caches, run directories and nested `.git` directories out
+   of commits. Source and release links belong to `Nekaiversy/AsyncFabric`.

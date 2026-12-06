@@ -1,90 +1,34 @@
 # AsyncFabric API
 
-Essential hooks for modding with Fabric.
+API modules for [AsyncFabric](https://github.com/Nekaiversy/AsyncFabric), derived
+from [Fabric API](https://github.com/FabricMC/fabric-api). The target is Minecraft
+26.3 with Java 25. Use AsyncFabric Loader and mods built for AsyncFabric.
 
-AsyncFabric API is the library for essential hooks and interoperability mechanisms for AsyncFabric mods. Examples include:
+The aggregate API JAR embeds the runtime modules, including `asyncfabric-async-api-v1`.
+Place that aggregate JAR in `mods/`; adding its individual module JARs as well
+creates duplicate mods. Downloads belong to the
+[AsyncFabric releases](https://github.com/Nekaiversy/AsyncFabric/releases).
 
-- Exposing functionality that is useful but difficult to access for many mods such as particles, biomes and dimensions
-- Adding events, hooks and APIs to improve interoperability between mods.
-- Essential features such as registry synchronization and adding information to crash reports.
-- An advanced rendering API designed for compatibility with optimization mods and graphics overhaul mods.
+Ordinary events stay on the emitting thread. An explicitly audited listener can
+opt into `AUTO`; future-based `AsyncEvent` provides asynchronous completion.
+World ticking is experimental and disabled by default. See the
+[async audit](../ASYNC_AUDIT.md) for remaining ownership and lifecycle limits.
 
-Also check out [AsyncFabric Loader](https://github.com/FabricMC/fabric-loader), the (mostly) version-independent mod loader that powers Fabric. AsyncFabric API is a mod like any other AsyncFabric mod which requires AsyncFabric Loader to be installed.
+## Building
 
-For support and discussion for both developers and users, visit [the AsyncFabric Discord server](https://discord.gg/v6v4pMv).
+Publish the loader into local Maven first, then build this project:
 
-## Using AsyncFabric API to play with mods
-
-Make sure you have installed fabric loader first. More information about installing AsyncFabric Loader can be found [here](https://fabricmc.net/use/).
-
-To use AsyncFabric API, download it from [CurseForge](https://www.curseforge.com/minecraft/mc-mods/fabric-api), [GitHub Releases](https://github.com/FabricMC/fabric/releases) or [Modrinth](https://modrinth.com/mod/fabric-api).
-
-The downloaded jar file should be placed in your `mods` folder.
-
-## Using AsyncFabric API to develop mods
-
-To set up a AsyncFabric development environment, check out the [AsyncFabric example mod](https://github.com/FabricMC/fabric-example-mod) and follow the instructions there. The example mod already depends on AsyncFabric API.
-
-To include the full AsyncFabric API with all modules in the development environment, add the following to your `dependencies` block in the gradle buildscript:
-
-### Groovy DSL
-
-```groovy
-implementation "net.fabricmc.fabric-api:fabric-api:FABRIC_API_VERSION"
+```bash
+bash ./build-api.sh
 ```
 
-### Kotlin DSL
+The script packages classtweaker providers before the full build. On Windows use
+`powershell -NoProfile -ExecutionPolicy Bypass -File _tools/verify.ps1` from the repository root.
+Build output is in `build/libs/`. The API uses Maven group
+`net.asyncfabric.asyncfabric-api` and artifact `asyncfabric-api`; this repository
+does not configure a public AsyncFabric Maven service.
 
-```kotlin
-implementation("net.fabricmc.fabric-api:fabric-api:FABRIC_API_VERSION")
-```
-
-Alternatively, modules from AsyncFabric API can be specified individually as shown below (including module jar to your mod jar):
-
-### Groovy DSL
-
-```groovy
-// Make a collection of all api modules we wish to use
-Set<String> apiModules = [
-    "asyncfabric-api-base",
-    "fabric-command-api-v1",
-    "asyncfabric-lifecycle-events-v1",
-    "asyncfabric-networking-api-v1"
-]
-
-// Add each module as a dependency
-apiModules.forEach {
-    include(implementation(fabricApi.module(it, FABRIC_API_VERSION)))
-}
-```
-
-### Kotlin DSL
-
-```kotlin
-// Make a set of all api modules we wish to use
-setOf(
-    "asyncfabric-api-base",
-    "fabric-command-api-v1",
-    "asyncfabric-lifecycle-events-v1",
-    "asyncfabric-networking-api-v1"
-).forEach {
-    // Add each module as a dependency
-    implementation(fabricApi.module(it, FABRIC_API_VERSION))
-}
-```
-
-<!--Linked to gradle documentation on properties-->
-Instead of hardcoding version constants all over the build script, Gradle properties may be used to replace these constants. Properties are defined in the `gradle.properties` file at the root of a project. More information is available [here](https://docs.gradle.org/current/userguide/organizing_gradle_projects.html#declare_properties_in_gradle_properties_file).
-
-## Contributing
-
-See something AsyncFabric API doesn't support, a bug or something that may be useful? We welcome contributions to improve AsyncFabric API.
-Make sure to read [the development guidelines](./CONTRIBUTING.md).
-
-## Modules
-
-AsyncFabric API is designed to be modular for ease of updating. This also has the advantage of splitting up the codebase into smaller chunks.
-
-Each module contains its own `README.md`* explaining the module's purpose and additional info on using the module.
-
-\* The README for each module is being worked on; not every module has a README at the moment
+Contributions and bug reports belong to
+[Nekaiversy/AsyncFabric](https://github.com/Nekaiversy/AsyncFabric/issues).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for inherited development conventions.
+Licensed under Apache-2.0, as upstream.

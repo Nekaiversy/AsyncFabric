@@ -28,7 +28,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,11 +43,10 @@ import net.asyncfabric.api.event.EventThreadMode;
 import net.asyncfabric.impl.base.event.EventWorkerPool;
 
 /**
- * Covers the automatic parallel dispatch of {@code EventFactory} events.
+ * Covers explicitly opted-in parallel dispatch of {@code EventFactory} events.
  *
- * <p>The point of the default is that a mod author writes an ordinary listener and still gets
- * parallelism, so these tests use plain listeners and plain {@link EventFactory#createArrayBacked}
- * calls — no opt-in API is exercised.
+ * <p>Fabric callbacks retain emitting-thread behavior by default. Tests that exercise worker
+ * dispatch mark only their listener interfaces with {@link EventDispatch}.
  */
 class ParallelEventDispatchTest {
 	@BeforeEach
@@ -82,6 +83,37 @@ class ParallelEventDispatchTest {
 
 		assertEquals(0, onCaller.get(), "listeners must not run on the emitting thread");
 		assertFalse(threads.isEmpty(), "listeners must run somewhere");
+	}
+
+	@Test
+	void unannotatedVoidListenerStaysOnEmittingThread() {
+		Event<DefaultListener> event = EventFactory.createArrayBacked(DefaultListener.class, listeners -> () -> {
+			for (DefaultListener listener : listeners) {
+				listener.onEvent();
+			}
+		});
+
+		Thread caller = Thread.currentThread();
+		List<Thread> seen = new CopyOnWriteArrayList<>();
+		event.register(() -> seen.add(Thread.currentThread()));
+		event.invoker().onEvent();
+
+		assertEquals(List.of(caller), seen, "unannotated events must preserve Fabric's caller-thread contract");
+	}
+
+	@Test
+	void annotationWithoutAnExplicitModeStaysOnEmittingThread() {
+		Event<AnnotationDefaultListener> event = EventFactory.createArrayBacked(AnnotationDefaultListener.class, listeners -> () -> {
+			for (AnnotationDefaultListener listener : listeners) {
+				listener.onEvent();
+			}
+		});
+		Thread caller = Thread.currentThread();
+		List<Thread> seen = new CopyOnWriteArrayList<>();
+		event.register(() -> seen.add(Thread.currentThread()));
+		event.invoker().onEvent();
+
+		assertEquals(List.of(caller), seen, "the annotation's default mode must preserve caller-thread dispatch");
 	}
 
 	@Test
@@ -139,6 +171,138 @@ class ParallelEventDispatchTest {
 		emitter.join(20000);
 
 		assertEquals(count, finished.get(), "the invoker must have waited for all listeners");
+	}
+
+	@Test
+	void concurrentEmissionsHaveIndependentPhaseBarriers() throws Exception {
+		String previousThreadCount = System.getProperty(EventWorkerPool.THREADS_PROPERTY);
+		System.setProperty(EventWorkerPool.THREADS_PROPERTY, "2");
+		EventWorkerPool.resetForTests();
+
+		CountDownLatch firstSubmitted = new CountDownLatch(1);
+		CountDownLatch resumeFirst = new CountDownLatch(1);
+		CountDownLatch releaseListeners = new CountDownLatch(1);
+		AtomicInteger secondFinished = new AtomicInteger();
+		AtomicReference<Throwable> failure = new AtomicReference<>();
+		Event<ConcurrentListener> event = EventFactory.createArrayBacked(ConcurrentListener.class, handlers -> id -> {
+			for (int i = 0; i < handlers.length; i++) {
+				handlers[i].onEvent(id);
+
+				if (id == 1 && i == 0) {
+					// Leave one future in the first emission before it reaches its phase barrier.
+					firstSubmitted.countDown();
+
+					try {
+						if (!resumeFirst.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("first emission stalled");
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						throw new IllegalStateException(e);
+					}
+				}
+			}
+		});
+
+		for (int i = 0; i < 2; i++) {
+			event.register(id -> {
+				if (id == 2) {
+					secondFinished.incrementAndGet();
+					return;
+				}
+
+				try {
+					releaseListeners.await(10, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			});
+		}
+
+		Thread first = new Thread(() -> emit(event, 1, failure), "event-emission-one");
+		Thread second = new Thread(() -> emit(event, 2, failure), "event-emission-two");
+		first.start();
+
+		try {
+			assertTrue(firstSubmitted.await(5, TimeUnit.SECONDS));
+			second.start();
+			second.join(5_000);
+			assertFalse(second.isAlive(), "the second emission must not join the first emission's pending future");
+			assertEquals(2, secondFinished.get(), "the second emission must finish its own listener phase");
+			assertTrue(first.isAlive(), "the first emission must still be waiting independently");
+		} finally {
+			releaseListeners.countDown();
+			resumeFirst.countDown();
+			first.join(5_000);
+			second.join(5_000);
+			EventWorkerPool.resetForTests();
+
+			if (previousThreadCount == null) {
+				System.clearProperty(EventWorkerPool.THREADS_PROPERTY);
+			} else {
+				System.setProperty(EventWorkerPool.THREADS_PROPERTY, previousThreadCount);
+			}
+		}
+
+		assertFalse(first.isAlive(), "first emission did not finish");
+		assertFalse(second.isAlive(), "second emission did not finish");
+		assertEquals(null, failure.get(), "neither emission should fail");
+	}
+
+	private static void emit(Event<ConcurrentListener> event, int id, AtomicReference<Throwable> failure) {
+		try {
+			event.invoker().onEvent(id);
+		} catch (Throwable t) {
+			failure.compareAndSet(null, t);
+		}
+	}
+
+	@Test
+	void synchronousInvokerFailureStillJoinsDispatchedListeners() throws Exception {
+		CountDownLatch listenerStarted = new CountDownLatch(1);
+		CountDownLatch releaseListener = new CountDownLatch(1);
+		AtomicBoolean listenerFinished = new AtomicBoolean();
+		AtomicReference<Throwable> failure = new AtomicReference<>();
+		Event<ConcurrentListener> event = EventFactory.createArrayBacked(ConcurrentListener.class, handlers -> id -> {
+			handlers[0].onEvent(id);
+			throw new IllegalStateException("factory failure");
+		});
+
+		event.register(id -> {
+			listenerStarted.countDown();
+
+			try {
+				releaseListener.await();
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+
+			listenerFinished.set(true);
+			throw new IllegalArgumentException("listener failure");
+		});
+		event.register(id -> { });
+
+		Thread emitter = new Thread(() -> {
+			try {
+				event.invoker().onEvent(1);
+			} catch (Throwable t) {
+				failure.set(t);
+			}
+		}, "event-custom-factory-failure");
+		emitter.start();
+
+		try {
+			assertTrue(listenerStarted.await(5, TimeUnit.SECONDS));
+			assertTrue(emitter.isAlive(), "the emission must wait for work already dispatched");
+		} finally {
+			releaseListener.countDown();
+		}
+
+		emitter.join(5_000);
+		assertFalse(emitter.isAlive());
+		assertTrue(listenerFinished.get());
+		assertNotNull(failure.get(), "the factory failure must propagate");
+		assertEquals("factory failure", failure.get().getMessage());
+		assertEquals(1, failure.get().getSuppressed().length);
+		assertEquals("listener failure", failure.get().getSuppressed()[0].getMessage());
 	}
 
 	@Test
@@ -286,7 +450,7 @@ class ParallelEventDispatchTest {
 	}
 
 	@Test
-	void singleListenerSkipsTheDispatcher() {
+	void singleListenerRunsOnWorkerThread() {
 		Event<VoidListener> event = EventFactory.createArrayBacked(VoidListener.class, listeners -> () -> {
 			for (VoidListener listener : listeners) {
 				listener.onEvent();
@@ -299,8 +463,7 @@ class ParallelEventDispatchTest {
 		event.register(() -> seen.add(Thread.currentThread()));
 		event.invoker().onEvent();
 
-		// proxy overhead for a single listener is pure cost; it stays inline
-		assertEquals(caller, seen.get(0));
+		assertFalse(caller == seen.get(0), "AUTO listeners must leave the emitting thread even when there is only one");
 	}
 
 	@Test
@@ -315,11 +478,24 @@ class ParallelEventDispatchTest {
 		event.invoker().onEvent();
 	}
 
+	@EventDispatch(EventThreadMode.AUTO)
 	@FunctionalInterface
 	interface VoidListener {
 		void onEvent();
 	}
 
+	@FunctionalInterface
+	interface DefaultListener {
+		void onEvent();
+	}
+
+	@EventDispatch
+	@FunctionalInterface
+	interface AnnotationDefaultListener {
+		void onEvent();
+	}
+
+	@EventDispatch(EventThreadMode.AUTO)
 	@FunctionalInterface
 	interface FlagListener {
 		boolean allow();
@@ -329,5 +505,11 @@ class ParallelEventDispatchTest {
 	@FunctionalInterface
 	interface MainThreadListener {
 		void onEvent();
+	}
+
+	@EventDispatch(EventThreadMode.AUTO)
+	@FunctionalInterface
+	interface ConcurrentListener {
+		void onEvent(int emissionId);
 	}
 }

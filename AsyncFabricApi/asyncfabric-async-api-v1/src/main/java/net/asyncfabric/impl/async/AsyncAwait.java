@@ -16,13 +16,17 @@
 
 package net.asyncfabric.impl.async;
 
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import net.minecraft.util.thread.BlockableEventLoop;
 
 /**
  * Blocks the game thread on a future with a timeout.
@@ -30,6 +34,10 @@ import org.slf4j.LoggerFactory;
  * <p>A hung listener must not freeze the game forever, so every synchronous wait on async
  * work is bounded. On timeout the game continues and a loud error names the event and the
  * timeout, which is far easier to diagnose than a frozen window.
+ * When the caller owns the associated game loop, queued tasks are serviced while waiting so a
+ * listener can safely return work handed back through {@code GameThread}.
+ * Ordered lifecycle listeners that have not started are skipped after a timeout or interrupt.
+ * An already running listener and its future may continue; this does not establish quiescence.
  *
  * <p>Waits here are intentional: lifecycle moments (server starting, stopping) must complete
  * before the game moves on. Tick events never use this — they never block.
@@ -47,7 +55,7 @@ public final class AsyncAwait {
 	 *
 	 * @param future the work to wait for
 	 * @param eventName event name used in diagnostics
-	 * @param server server the game thread belongs to, used to detect deadlock
+	 * @param server game loop the callback may need to schedule work onto
 	 */
 	public static void blockOn(CompletableFuture<?> future, String eventName, Object server) {
 		if (future == null || future.isDone()) {
@@ -57,16 +65,40 @@ public final class AsyncAwait {
 
 		long timeoutMs = Long.getLong(TIMEOUT_PROPERTY, DEFAULT_TIMEOUT_MS);
 
+		if (timeoutMs <= 0) {
+			LOGGER.warn("Invalid value for -D{}={}; using the {} ms default", TIMEOUT_PROPERTY,
+					timeoutMs, DEFAULT_TIMEOUT_MS);
+			timeoutMs = DEFAULT_TIMEOUT_MS;
+		}
+
+		long startNanos = System.nanoTime();
+		long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+
 		try {
-			future.get(timeoutMs, TimeUnit.MILLISECONDS);
+			if (server instanceof BlockableEventLoop<?> eventLoop && eventLoop.isSameThread()) {
+				// Lifecycle listeners may return GameThread.runOnServer/runOnClient futures. A plain
+				// get() here would block the very loop that must execute those queued tasks.
+				eventLoop.managedBlock(() -> future.isDone() || Thread.currentThread().isInterrupted()
+						|| System.nanoTime() - startNanos >= timeoutNanos);
+
+				if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+
+				if (!future.isDone()) throw new TimeoutException();
+
+				future.get();
+			} else {
+				future.get(timeoutMs, TimeUnit.MILLISECONDS);
+			}
 		} catch (TimeoutException e) {
+			AsyncDispatch.abandonPending(future);
 			LOGGER.error("Async listener for {} did not finish within {} ms; continuing without it. "
-							+ "Raise the limit with -D%s=<millis> or fix the slow listener.",
+							+ "Raise the limit with -D{}=<millis> or fix the slow listener.",
 					eventName, timeoutMs, TIMEOUT_PROPERTY);
 		} catch (InterruptedException e) {
+			AsyncDispatch.abandonPending(future);
 			Thread.currentThread().interrupt();
 			LOGGER.warn("Interrupted while waiting for async {}", eventName);
-		} catch (java.util.concurrent.ExecutionException e) {
+		} catch (CancellationException | ExecutionException e) {
 			LOGGER.error("Async listener for {} failed", eventName, unwrap(e));
 		}
 	}
@@ -79,8 +111,9 @@ public final class AsyncAwait {
 	}
 
 	private static Throwable unwrap(Throwable throwable) {
-		if (throwable instanceof CompletionException && throwable.getCause() != null) {
-			return throwable.getCause();
+		while ((throwable instanceof CompletionException || throwable instanceof ExecutionException)
+				&& throwable.getCause() != null && throwable.getCause() != throwable) {
+			throwable = throwable.getCause();
 		}
 
 		return throwable;

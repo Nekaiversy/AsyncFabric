@@ -17,7 +17,7 @@
 package net.asyncfabric.impl.async.world;
 
 /**
- * Outcome of an attempted parallel entity tick.
+ * Outcome of an attempted parallel world-tick operation.
  *
  * <p>The distinction matters more than it looks. Re-running the vanilla tick after a failed
  * parallel one is only safe when <em>no entity was advanced yet</em>; replaying after a partial
@@ -36,9 +36,14 @@ public enum TickOutcome {
 	SKIPPED,
 
 	/**
-	 * Some entities advanced and then the run failed. The world is consistent but the tick is
-	 * incomplete; replaying it would double-tick the entities that already moved, so the caller
-	 * must not replay. Reported loudly through {@link RaceGuard}.
+	 * Work may have advanced before the run failed. The tick is incomplete or its progress is
+	 * unknown; replaying could double-tick state that already moved, so the caller must not replay.
+	 * Reported loudly through {@link RaceGuard}.
 	 */
-	PARTIAL
+	PARTIAL;
+
+	/** @return whether the caller may safely run the untouched sequential tick */
+	public boolean shouldRunSequentialFallback() {
+		return this == SKIPPED;
+	}
 }

@@ -34,10 +34,9 @@ import java.lang.annotation.Target;
  * }
  * }</pre>
  *
- * <p>The default is {@link EventThreadMode#AUTO}: listeners are expected to be thread-safe and
- * are spread over the dispatch pool. Mark an event {@link EventThreadMode#MAIN_THREAD} when its
- * listeners touch things that are not safe off the game thread — the render pipeline, the
- * OpenGL context, window state, or world and registry mutation without a hand-off.
+ * <p>The default is {@link EventThreadMode#MAIN_THREAD}, preserving the emitting-thread behavior
+ * of Fabric events. Mark an event {@link EventThreadMode#AUTO} only after its listeners have been
+ * audited for concurrent off-thread execution.
  *
  * @see EventThreadMode
  */
@@ -48,5 +47,5 @@ public @interface EventDispatch {
 	/**
 	 * @return where this event's listeners run
 	 */
-	EventThreadMode value() default EventThreadMode.AUTO;
+	EventThreadMode value() default EventThreadMode.MAIN_THREAD;
 }

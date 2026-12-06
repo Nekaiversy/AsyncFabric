@@ -81,6 +81,14 @@ public final class RegionGrid {
 		return index(rx, rz);
 	}
 
+	/** @return whether the chunk lies inside the rectangular regions represented by this grid */
+	public boolean contains(int chunkX, int chunkZ) {
+		long rx = Math.floorDiv((long) chunkX - originX, regionSize);
+		long rz = Math.floorDiv((long) chunkZ - originZ, regionSize);
+
+		return rx >= 0 && rx < width && rz >= 0 && rz < owners.length / width;
+	}
+
 	/** @return total number of regions */
 	public int regionCount() {
 		return owners.length;

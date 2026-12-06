@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -164,9 +165,8 @@ public class AsyncEventTests {
 			List<CompletableFuture<Void>> futures = new ArrayList<>(listeners.length);
 
 			for (Step listener : listeners) {
-				futures.add(listener.step().exceptionally(throwable -> {
-					ListenerFailures.record("test", throwable);
-					return null;
+				futures.add(listener.step().whenComplete((ignored, throwable) -> {
+					if (throwable != null) ListenerFailures.record("test", throwable);
 				}));
 			}
 
@@ -179,12 +179,15 @@ public class AsyncEventTests {
 		event.register(() -> CompletableFuture.runAsync(completed::countDown, AsyncScheduler.executor()));
 		event.register(() -> CompletableFuture.runAsync(completed::countDown, AsyncScheduler.executor()));
 
-		event.invoker().step().join();
+		CompletionException failure = Assertions.assertThrows(CompletionException.class,
+				() -> event.invoker().step().join(), "the aggregate future must report listener failures");
 
 		Assertions.assertDoesNotThrow(() -> {
 			boolean finished = completed.await(TIMEOUT_SECONDS, TimeUnit.SECONDS);
 			Assertions.assertTrue(finished, "healthy listeners must still run");
 		});
+		Assertions.assertEquals("boom", failure.getCause().getMessage());
+		Assertions.assertEquals(1, ListenerFailures.count("test"));
 	}
 
 	/** Listeners must run on scheduler threads, never on the calling thread. */

@@ -31,6 +31,8 @@ import net.asyncfabric.impl.async.AsyncDispatch;
  * thread waits for them before continuing, with a timeout — lifecycle moments gate progress,
  * and letting the server tick before mods finished their startup work would be worse than a
  * short delay.
+ * If the wait times out or is interrupted, listeners that have not started are skipped.
+ * Already running callbacks may continue and must manage their own cancellation.
  *
  * <p>Listeners must not touch the world: they run on a worker thread. Hand work back with
  * {@link net.asyncfabric.api.async.v1.GameThread#runOnServer}. Listeners run one at a time,
@@ -67,7 +69,8 @@ public final class AsyncServerLifecycleEvents {
 	/**
 	 * Called after the server stopped and all levels are closed, off the game thread.
 	 *
-	 * <p>Nothing waits for this future; the process is already on its way out.
+	 * <p>The server thread waits for the returned future with the lifecycle timeout before
+	 * exiting, so daemon workers can finish final cleanup. Levels are already closed.
 	 */
 	public static final AsyncEvent<ServerStopped> SERVER_STOPPED = AsyncEventFactory.createOrdered(
 			ServerStopped.class, listeners -> server -> AsyncDispatch.chainAll(listeners, listener -> listener.onServerStopped(server)));

@@ -6,9 +6,9 @@
   "environment": "*",
   "description": "The base mod loader. AsyncFabric fork of Fabric Loader.",
   "contact": {
-    "homepage": "https://github.com/AsyncFabric/AsyncFabricLoader",
-    "issues": "https://github.com/AsyncFabric/AsyncFabricLoader/issues",
-    "sources": "https://github.com/AsyncFabric/AsyncFabricLoader"
+    "homepage": "https://github.com/Nekaiversy/AsyncFabric/tree/master/AsyncFabricLoader",
+    "issues": "https://github.com/Nekaiversy/AsyncFabric/issues",
+    "sources": "https://github.com/Nekaiversy/AsyncFabric/tree/master/AsyncFabricLoader"
   },
   "license": "Apache-2.0",
   "icon": "assets/asyncfabricloader/icon.png",

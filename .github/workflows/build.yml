@@ -33,11 +33,11 @@ jobs:
       # empty, not "false": the loader only checks truthiness.
       - name: Build loader
         working-directory: AsyncFabricLoader
-        run: ./gradlew build -x javadoc --stacktrace
+        run: ./gradlew build -x javadoc --stacktrace --no-daemon --max-workers=2 --no-parallel
 
       - name: Publish loader to the local maven repository
         working-directory: AsyncFabricLoader
-        run: ./gradlew publishToMavenLocal -x javadoc --stacktrace
+        run: ./gradlew publishToMavenLocal -x javadoc --stacktrace --no-daemon --max-workers=2 --no-parallel
 
       - name: Align the API's loader version with what was published
         # GITHUB_ACTIONS cannot be overridden from `env:` — the runner injects it — so the loader
@@ -87,8 +87,10 @@ jobs:
           {
             echo "## Test results"
             echo
+            echo "| Suite | Tests | Failures | Errors |"
+            echo "| --- | ---: | ---: | ---: |"
             found=0
-            for report in $(find AsyncFabricApi AsyncFabricLoader -path '*/test-results/test/*.xml' 2>/dev/null); do
+            for report in $(find AsyncFabricApi AsyncFabricLoader -path '*/test-results/*/*.xml' 2>/dev/null); do
               found=1
               tests=$(grep -o 'tests="[0-9]*"' "$report" | head -1 | grep -o '[0-9]*')
               failures=$(grep -o 'failures="[0-9]*"' "$report" | head -1 | grep -o '[0-9]*')
@@ -123,6 +125,7 @@ jobs:
             AsyncFabricApi/build/libs/asyncfabric-api-*.jar
             !AsyncFabricApi/build/libs/*-sources.jar
             !AsyncFabricApi/build/libs/*-javadoc.jar
+            !AsyncFabricApi/build/libs/*-fatjavadoc.jar
             !AsyncFabricApi/build/libs/*-testmod.jar
           if-no-files-found: error
 

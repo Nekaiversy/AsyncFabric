@@ -1,31 +1,21 @@
-asyncfabric-loader
-==================
+# AsyncFabric Loader
 
-The mod loader for AsyncFabric — a fork of [AsyncFabric Loader](https://github.com/FabricMC/fabric-loader).
-It provides mod loading facilities and useful abstractions for other mods to use.
+The loader component of [AsyncFabric](https://github.com/Nekaiversy/AsyncFabric),
+a fork of [Fabric Loader](https://github.com/FabricMC/fabric-loader).
 
-The fork is source-compatible with AsyncFabric: the `net.fabricmc.*` packages and the `asyncfabricloader`
-mod ID are unchanged, so existing AsyncFabric mods load as-is. Only the Maven coordinates
-(`net.asyncfabric:asyncfabric-loader`) and the version suffix (`+async`) differ.
+AsyncFabric uses `net.asyncfabric.*` packages and `asyncfabric.mod.json` metadata.
+Mods built only for Fabric are rejected. Bundled toolchain libraries retain the
+compatibility contracts described in the [repository guide](../README.md).
+Startup discovery and entrypoints use workers with barriers before later stages.
 
-## Building
+Build with JDK 25 through the root Windows wrapper, or:
 
-Requires Java 21+ to build.
-
-```
-./gradlew build
+```bash
+./gradlew build publishToMavenLocal -x javadoc --no-daemon --max-workers=2
 ```
 
-The mod loader jar lands in `build/libs/asyncfabric-loader-<version>-signed.jar`.
+Artifacts are written to `build/libs/`. The loader JAR needs the libraries listed
+in its matching JSON metadata. Publish locally before building the API.
+See [fork maintenance](../FORK.md) and [async limitations](../ASYNC_AUDIT.md).
 
-## Upstream
-
-```
-git remote add upstream https://github.com/FabricMC/fabric-loader.git
-git fetch upstream
-git rebase upstream/master
-```
-
-## License
-
-Licensed under the Apache License 2.0.
+Licensed under Apache-2.0, as upstream.

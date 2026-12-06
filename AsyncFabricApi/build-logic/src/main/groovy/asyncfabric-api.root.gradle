@@ -1,4 +1,5 @@
 import net.asyncfabric.impl.build.FabricApiBuildUtils
+import net.asyncfabric.impl.build.NestedJarMetadata
 
 plugins {
 	id "asyncfabric-api.root-versioning"
@@ -43,6 +44,8 @@ loom {
 	uncompressNestedJars = true
 }
 
+NestedJarMetadata.configure(project, tasks.named("jar"), "validateNestedJarMetadata")
+
 tasks.register("checkNoDuplicateFiles", Zip) {
 	inputs.files configurations.nestedJars
 	destinationDirectory = layout.buildDirectory.dir("test")
@@ -85,18 +88,4 @@ tasks.register("classTweakerJars") {
 	description = "Assembles the jars of every module that publishes a classtweaker"
 
 	dependsOn classTweakerProviders.collect { "${it.path}:jar" }
-}
-
-allprojects { target ->
-	if (target == project || !FabricApiBuildUtils.isFabricModule(target)) {
-		return
-	}
-
-	// withType instead of matching{}.configureEach: the compile tasks are created after this
-	// script runs, and a name-based matcher does not pick them up retroactively.
-	target.tasks.withType(JavaCompile).configureEach { task ->
-		if (task.name == "compileJava" || task.name == "compileClientJava") {
-			task.dependsOn rootProject.tasks.named("classTweakerJars")
-		}
-	}
 }

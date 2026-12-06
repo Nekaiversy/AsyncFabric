@@ -20,11 +20,15 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 /**
  * Counts listener failures so a misbehaving mod is visible in logs instead of silently
  * completing futures exceptionally.
  */
 public final class ListenerFailures {
+	private static final Logger LOGGER = LoggerFactory.getLogger("AsyncFabric/Async");
 	private static final Map<String, AtomicLong> COUNTS = new ConcurrentHashMap<>();
 
 	private ListenerFailures() {
@@ -32,6 +36,7 @@ public final class ListenerFailures {
 
 	public static void record(String source, Throwable throwable) {
 		COUNTS.computeIfAbsent(source, key -> new AtomicLong()).incrementAndGet();
+		LOGGER.error("Async listener failed in {}", source, throwable);
 	}
 
 	/** @return how often the given source failed since startup */

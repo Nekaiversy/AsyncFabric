@@ -23,7 +23,9 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -39,10 +41,10 @@ import net.asyncfabric.api.event.EventThreadMode;
  *
  * <p>Fabric's invokers are generated lambdas of the shape
  * {@code listeners -> args -> { for (L l : listeners) l.handle(args); }}. There are hundreds of
- * them across the API, so rewriting each one is neither practical nor safe. This class works one
- * level lower: the listener array handed to the factory is filled with deferring proxies, so the
- * untouched loop hands each listener to the worker pool. That is what takes every module off the
- * single thread without editing a single invoker lambda.
+ * them across the API, so rewriting each one is neither practical nor safe. For listener types
+ * explicitly annotated with {@link EventDispatch} and {@link EventThreadMode#AUTO}, this class
+ * works one level lower: the listener array handed to the factory is filled with deferring
+ * proxies, so the untouched loop hands each listener to the worker pool.
  *
  * <p><b>Phases stay ordered.</b> Phases exist to express ordering between groups of listeners, so
  * the last listener of each phase waits for the rest of its own phase before returning. The
@@ -73,7 +75,7 @@ public final class EventDispatchEngine {
 	 */
 	static <T> T createInvoker(Function<T[], T> factory, T[] listeners, Class<? super T> listenerClass,
 			int[] phaseSizes) {
-		if (listeners.length < 2 || !isParallel(listenerClass)) {
+		if (listeners.length == 0 || !isParallel(listenerClass)) {
 			return factory.apply(listeners);
 		}
 
@@ -124,7 +126,7 @@ public final class EventDispatchEngine {
 	static EventThreadMode modeOf(Class<?> listenerClass) {
 		EventDispatch annotation = listenerClass.getAnnotation(EventDispatch.class);
 
-		return annotation != null ? annotation.value() : EventThreadMode.AUTO;
+		return annotation != null ? annotation.value() : EventThreadMode.MAIN_THREAD;
 	}
 
 	static boolean hasVoidHandler(Class<?> listenerClass) {
@@ -196,16 +198,32 @@ public final class EventDispatchEngine {
 					DispatchScope scope = new DispatchScope();
 					DispatchScope.push(scope);
 
-					Object result;
+					Object result = null;
+					Throwable dispatchFailure = null;
 
 					try {
 						result = callReflectively(invoker, target, args);
+					} catch (Throwable failure) {
+						dispatchFailure = failure;
 					} finally {
+						// Custom invoker factories can throw before reaching a phase's last listener.
+						// Join work already handed off so no callback outlives this emission.
+						scope.awaitOutstanding();
 						DispatchScope.pop();
 					}
 
-					// rethrown after the loop, exactly like vanilla's accumulating invoker
-					scope.rethrowFailures();
+					try {
+						// rethrown after the loop, exactly like vanilla's accumulating invoker
+						scope.rethrowFailures();
+					} catch (Throwable listenerFailure) {
+						if (dispatchFailure == null) {
+							dispatchFailure = listenerFailure;
+						} else if (dispatchFailure != listenerFailure) {
+							dispatchFailure.addSuppressed(listenerFailure);
+						}
+					}
+
+					if (dispatchFailure != null) throw dispatchFailure;
 
 					return result;
 				});
@@ -236,39 +254,13 @@ public final class EventDispatchEngine {
 
 	/** One phase's worth of work; its last listener waits for the whole phase. */
 	private static final class PhaseGate {
-		private final List<CompletableFuture<Void>> pending = new ArrayList<>();
-
-		synchronized void add(CompletableFuture<Void> future) {
-			pending.add(future);
-		}
-
-		/** Blocks until every listener of this phase finished. */
-		void await() {
-			CompletableFuture<Void>[] futures;
-
-			synchronized (this) {
-				if (pending.isEmpty()) return;
-
-				@SuppressWarnings("unchecked")
-				CompletableFuture<Void>[] copy = pending.toArray(new CompletableFuture[0]);
-				futures = copy;
-				pending.clear();
-			}
-
-			for (CompletableFuture<Void> future : futures) {
-				try {
-					future.join();
-				} catch (CompletionException | CancellationException e) {
-					// failures were recorded by the worker; the scope reports them once
-				}
-			}
-		}
 	}
 
-	/** Collects listener failures for one emission. */
+	/** Per-emission state; invoker proxies are shared, so phase futures must not be. */
 	private static final class DispatchScope {
 		private static final ThreadLocal<List<DispatchScope>> STACK = ThreadLocal.withInitial(ArrayList::new);
 
+		private final Map<PhaseGate, List<CompletableFuture<Void>>> pending = new IdentityHashMap<>();
 		private final List<Throwable> failures = new ArrayList<>();
 
 		static DispatchScope current() {
@@ -286,6 +278,42 @@ public final class EventDispatchEngine {
 			stack.remove(stack.size() - 1);
 
 			if (stack.isEmpty()) STACK.remove();
+		}
+
+		synchronized void add(PhaseGate gate, CompletableFuture<Void> future) {
+			pending.computeIfAbsent(gate, ignored -> new ArrayList<>()).add(future);
+		}
+
+		/** Blocks until every listener of this phase in this emission finished. */
+		void await(PhaseGate gate) {
+			List<CompletableFuture<Void>> futures;
+
+			synchronized (this) {
+				futures = pending.remove(gate);
+			}
+
+			if (futures == null) return;
+
+			for (CompletableFuture<Void> future : futures) {
+				try {
+					future.join();
+				} catch (CompletionException | CancellationException e) {
+					// failures were recorded by the worker; the scope reports them once
+				}
+			}
+		}
+
+		/** Joins every phase that a custom invoker may have left unfinished. */
+		void awaitOutstanding() {
+			List<PhaseGate> gates;
+
+			synchronized (this) {
+				gates = new ArrayList<>(pending.keySet());
+			}
+
+			for (PhaseGate gate : gates) {
+				await(gate);
+			}
 		}
 
 		synchronized void record(Throwable failure) {
@@ -378,7 +406,7 @@ public final class EventDispatchEngine {
 			Method target = makeInvocable(method);
 			ForkJoinPool pool = EventWorkerPool.pool();
 
-			gate.add(CompletableFuture.runAsync(() -> {
+			scope.add(gate, CompletableFuture.runAsync(() -> {
 				try {
 					callReflectively(listener, target, args);
 				} catch (Throwable t) {
@@ -388,7 +416,7 @@ public final class EventDispatchEngine {
 
 			// the phase ends here: wait so the untouched loop stays phase-ordered
 			if (lastOfPhase) {
-				gate.await();
+				scope.await(gate);
 			}
 
 			return null;
